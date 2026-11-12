@@ -174,7 +174,8 @@ def test_claude_runner_pins_settings_hooks_and_mcp_to_main_checkout(
     agent.ClaudeRunner().run(AgentRequest(adw_id="ab12cd34", agent_name="t", slash_command="/commit",
                                           working_dir=str(wt)), "hi", "haiku", out)
     argv = argv_file.read_text()
-    assert "--setting-sources user" in argv and "--strict-mcp-config" in argv
+    tokens = argv.split()
+    assert tokens[tokens.index("--setting-sources") + 1] == "--settings" and "--strict-mcp-config" in tokens
     assert str(wt / ".mcp.json") not in argv
     settings = json.loads((run_dir("ab12cd34") / "settings.json").read_text())
     hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
