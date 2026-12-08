@@ -19,16 +19,30 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ALLOWED_ENV_FILES = {".env.sample", ".env.example", ".env.template"}
 WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 PATH_TOOLS = WRITE_TOOLS | {"Read", "Grep", "Glob", "LS"}
+# credentials: no tool may touch them
 SENSITIVE_HOME_PATHS = [".ssh", ".aws/credentials", ".aws/config", ".config/gh", ".netrc", ".docker/config.json",
-                        ".kube/config", ".config/gcloud", ".azure", ".gnupg"]
+                        ".kube/config", ".config/gcloud", ".azure", ".gnupg", ".git-credentials",
+                        ".config/git/credentials", ".claude/.credentials.json", ".claude/settings.json",
+                        ".claude/settings.local.json", ".claude.json", ".npmrc", ".pypirc"]
+# the operator's own shell, git and Claude Code config: Bash may not name them at all (file-tool writes outside
+# the project are already blocked). Changing them would reach the operator's own interactive sessions.
+OPERATOR_HOME_PATHS = [".claude", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
+                       ".profile", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".gitconfig", ".config/git",
+                       ".curlrc", ".wgetrc", ".config/systemd", ".config/fish"]
+# home-only dotfiles, blocked by name in Bash wherever they appear ($H/.bashrc, cd ~ && ... .bashrc)
+HOME_DOTFILES = {".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".profile", ".zshrc",
+                 ".zshenv", ".zprofile", ".zlogin", ".gitconfig", ".git-credentials", ".netrc", ".claude.json",
+                 ".curlrc", ".wgetrc"}
 LOG_MAX_CHARS = 500
 
 
@@ -42,9 +56,9 @@ def project_dir(payload: dict) -> Path:
     return Path(root).resolve()
 
 
-def normalize(command: str) -> str:
+def normalize(command: str, lower: bool = True) -> str:
     """Lowercase, drop quotes/backslash escapes, collapse whitespace."""
-    text = command.lower()
+    text = command.lower() if lower else command
     text = re.sub(r"[\"'\\]", "", text)
     return " ".join(text.split())
 
@@ -66,16 +80,18 @@ def is_env_file(token: str) -> bool:
     return name == ".env" or name.startswith(".env.")
 
 
-def home_dir() -> Path:
-    return Path(os.path.expanduser("~")).resolve()
+def home_dirs() -> set[str]:
+    """$HOME and the account's real home: agents may run with an isolated HOME, the operator's files do not move."""
+    homes = {os.path.expanduser("~"), pwd.getpwuid(os.getuid()).pw_dir}
+    return {str(Path(h).resolve()).lower() for h in homes if h}
 
 
-def is_sensitive_path(raw: str) -> bool:
+def is_sensitive_path(raw: str, paths: list[str] = SENSITIVE_HOME_PATHS) -> bool:
     text = raw.strip().lower()
     if not text:
         return False
     # textual forms (~, $home) as they appear in shell commands
-    for p in SENSITIVE_HOME_PATHS:
+    for p in paths:
         for prefix in ("~/", "$home/", "${home}/"):
             if text.startswith(prefix + p) or f" {prefix}{p}" in f" {text}":
                 return True
@@ -83,8 +99,7 @@ def is_sensitive_path(raw: str) -> bool:
         resolved = str(Path(os.path.expanduser(raw)).resolve()).lower()
     except (OSError, RuntimeError):
         return True
-    home = str(home_dir()).lower()
-    return any(resolved == f"{home}/{p}" or resolved.startswith(f"{home}/{p}/") for p in SENSITIVE_HOME_PATHS)
+    return any(resolved == f"{h}/{p}" or resolved.startswith(f"{h}/{p}/") for h in home_dirs() for p in paths)
 
 
 # ----------------------------------------------------------------------------- bash rules
@@ -119,9 +134,78 @@ PIPE_TO_SHELL = [
 
 NET_CLIENTS = {"curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "scp", "sftp", "ssh", "rsync"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1", "0.0.0.0"}  # noqa: S104 - a host name, not a bind
+# a schemeless host argument (evil.com, user@localhost:22/x); userinfo never spans / ? # or a backslash
 HOST_TOKEN = re.compile(
-    r"^(?:[a-z][a-z0-9+.-]*://)?(?:[^@/\s]+@)?"
-    r"(\[[0-9a-f:.]+\]|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3}|localhost)(?::\d+)?(?:[/:]|$)")
+    r"^(?:[^@/?#\\\s]+@)?"
+    r"(\[[0-9a-f:.]+\]|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3}|localhost)(?::\d+)?(?:[/:?#\\]|$)")
+# Options that send traffic somewhere other than the URL on the command line (proxies, DNS/connect overrides,
+# config files, jump hosts) or run a command. Per client: (short letters, short letters that take a value,
+# long options). A short option's value may be attached (-xhost), so scanning a group stops at the first
+# letter that takes a value. wget accepts unambiguous long prefixes (--exec), so long names match by prefix.
+NET_FORBIDDEN_FLAGS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "curl": ("xK", "AbcCdDeEFHKmoPQrtTuUwxXyYz",
+             ("--proxy", "--preproxy", "--connect-to", "--resolve", "--doh-url", "--dns-servers", "--config",
+              "--socks4", "--socks4a", "--socks5", "--socks5-hostname", "--unix-socket", "--abstract-unix-socket")),
+    "wget": ("eiB", "aABDeiIlOoPQRtTUwX", ("--execute", "--input-file", "--base", "--config")),
+    "nc": ("xX", "iIMmOpqsTVwXx", ("--proxy",)),
+    "ssh": ("JFoWLRD", "BbcDEeFIiJLlmOopQRSWw", ()),
+    "scp": ("JFoS", "cDFiJloPS", ()),
+    "sftp": ("JFoSD", "BbcDFiJloPRS", ()),
+    "rsync": ("e", "eBfMT", ("--rsh", "--rsync-path")),
+}
+NET_FORBIDDEN_FLAGS["ncat"] = NET_FORBIDDEN_FLAGS["netcat"] = NET_FORBIDDEN_FLAGS["nc"]
+# proxy/config environment for any client, set inline (HTTPS_PROXY=x curl ...) or exported earlier in the command
+PROXY_ENV = re.compile(r"(^|[\s;&|(])(export\s+)?(https?|ftp|all|socks)_proxy\s*=|\b(curl_home|wgetrc|curlrc)\s*=", re.I)
+
+
+def url_host(url: str) -> str:
+    """Host of a scheme URL, or "" when it cannot be trusted. Userinfo is only valid before the first / ? #,
+    and parsers disagree about backslashes and stray @, so a URL with either in its authority is rejected."""
+    authority = re.split(r"[/?#]", url.split("://", 1)[-1], maxsplit=1)[0]
+    if "@" in authority or "\\" in authority:
+        return ""
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def is_loopback_url(url: str) -> bool:
+    url = url.strip()
+    return url_host(url if "://" in url else f"http://{url}") in LOOPBACK_HOSTS
+
+
+def _arg_host(arg: str) -> str | None:
+    """The host a network-client argument names, or None if it is not a host/URL argument."""
+    if "://" in arg:
+        return url_host(arg)
+    # a quoted header such as "content-type: application/json" is not host:path; hosts have no spaces
+    m = HOST_TOKEN.match(arg) or (REMOTE_COPY_ARG.match(arg) if " " not in arg else None)
+    return m.group(1) if m else None
+
+
+def _option_values(cmd: str, args: list[str]) -> set[int]:
+    """Indexes of separate short-option values (curl -o out.json): a file name there is not a host."""
+    takes_value = NET_FORBIDDEN_FLAGS.get(cmd, ("", "", ()))[1]
+    return {i + 1 for i, a in enumerate(args)
+            if a.startswith("-") and not a.startswith("--") and len(a) > 1 and a[-1] in takes_value
+            and not any(ch in takes_value for ch in a[1:-1])}
+
+
+def _forbidden_flag(cmd: str, args: list[str]) -> str | None:
+    short, takes_value, longs = NET_FORBIDDEN_FLAGS.get(cmd, ("", "", ()))
+    for a in args:
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if len(name) > 3 and any(f.startswith(name) for f in longs):
+                return a
+        elif a.startswith("-") and len(a) > 1:
+            for ch in a[1:]:
+                if ch in short:
+                    return a
+                if ch in takes_value:
+                    break
+    return None
 
 
 COMMAND_PREFIXES = {"env", "nohup", "time", "command", "exec", "xargs", "timeout", "nice", "stdbuf", "sudo", "doas"}
@@ -153,10 +237,10 @@ def _drop_literal_heredocs(command: str, depth: int) -> str:
 def _command_word(seg: str) -> tuple[str, list[str]]:
     toks = words(seg)
     i = 0
-    while i < len(toks) and (toks[i] in COMMAND_PREFIXES or "=" in toks[i] or toks[i].startswith("-")
+    while i < len(toks) and (toks[i].lower() in COMMAND_PREFIXES or "=" in toks[i] or toks[i].startswith("-")
                              or toks[i].isdigit()):
         i += 1
-    return (toks[i].rsplit("/", 1)[-1], toks[i + 1:]) if i < len(toks) else ("", [])
+    return (toks[i].rsplit("/", 1)[-1].lower(), toks[i + 1:]) if i < len(toks) else ("", [])
 
 
 def check_network(command: str, depth: int = 0) -> None:
@@ -175,7 +259,8 @@ def check_network(command: str, depth: int = 0) -> None:
         m = ARG_PLACEHOLDER.fullmatch(arg)
         return inner[int(m.group(1))] if m else arg
 
-    masked = normalize(WHOLE_QUOTED.sub(mask, _drop_literal_heredocs(command, depth).lower()))
+    # case is kept: curl -x (proxy) and -X (method) are different options
+    masked = normalize(WHOLE_QUOTED.sub(mask, _drop_literal_heredocs(command, depth)), lower=False)
     for seg in segments(masked):
         cmd, args = _command_word(seg)
         if cmd in SHELLS and "-c" in args and depth < 3:
@@ -184,12 +269,21 @@ def check_network(command: str, depth: int = 0) -> None:
                 check_network(unmask(args[pos]), depth + 1)
         if cmd not in NET_CLIENTS:
             continue
+        if PROXY_ENV.search(normalize(command)):
+            raise Blocked("proxy/config environment variables for network clients are not allowed")
         plain = [unmask(a).strip() for a in args]
+        if flag := _forbidden_flag(cmd, plain):
+            raise Blocked(f"{cmd} {flag.split('=', 1)[0]} can send traffic off loopback or run a command; not allowed")
+        # in-word quotes around a backslash (evil.com"\\@"localhost) vanish in normalize but reach the client
+        if re.search(r"\\[\"']*@", command):
+            raise Blocked("backslash before @ in a network client argument is not allowed")
+        values = _option_values(cmd, plain)
+        plain = [a.lower() for i, a in enumerate(plain) if i not in values]
         if cmd in LOCAL_CAPABLE_COPIERS:
             plain = [a for a in plain if a.startswith("rsync://") or REMOTE_COPY_ARG.match(a)]
             if not plain:
                 continue
-        hosts = [m.group(1) for a in plain if (m := HOST_TOKEN.match(a) or REMOTE_COPY_ARG.match(a))]
+        hosts = [h for a in plain if (h := _arg_host(a)) is not None]
         if not hosts or any(h not in LOOPBACK_HOSTS for h in hosts):
             raise Blocked("network clients may only reach localhost; outbound transfers are not allowed")
 
@@ -230,28 +324,119 @@ def check_find(seg: str) -> None:
         raise Blocked("find -delete/-exec rm outside the project is not allowed")
 
 
+GIT_OPTS_WITH_VALUE = {"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"}
+# config keys an agent may not set (git config or git -c): credential helpers leak or store tokens, aliases
+# rename blocked subcommands, the rest run commands inside the orchestrator's own git calls
+GIT_BLOCKED_CONFIG = re.compile(r"^(credential\.|alias\.|include\.|includeif\.|core\.(fsmonitor|hookspath|sshcommand|"
+                                r"pager|editor|askpass|gitproxy)|remote\.|url\.|push\.|branch\.)")
+
+
+def _command_args(toks: list[str], name: str) -> list[str] | None:
+    """Arguments after the first token named `name` (by basename), or None if the segment does not run it."""
+    for i, tok in enumerate(toks):
+        if tok.rsplit("/", 1)[-1] == name:
+            return toks[i + 1:]
+    return None
+
+
+def pipeline_agent() -> bool:
+    """True inside an agent the TAC orchestrator started (ClaudeRunner sets TAC_AGENT_RUN in the
+    claude process, which passes it to this hook; the agent's own shell cannot change it). The
+    agent-only rules below (no push, no gh writes, no git config, no home config, no web) would
+    otherwise also lock the operator out of their own interactive sessions in this repo."""
+    return bool(os.environ.get("TAC_AGENT_RUN"))
+
+
+PROTECTED_BRANCHES = {"main", "master"}
+
+
+def _push_destinations(rest: list[str]) -> list[str]:
+    """Destination branch of every refspec: +src:dst, src (same name), refs/heads/x or heads/x."""
+    refspecs = [a for a in rest if not a.startswith("-")][1:]  # the first positional is the remote
+    return [a.lstrip("+").rsplit(":", 1)[-1].removeprefix("refs/").removeprefix("heads/") for a in refspecs]
+
+
 def check_git(seg: str) -> None:
-    toks = words(seg)
-    if "git" not in toks:
+    args = _command_args(words(seg), "git")
+    if args is None:
         return
-    after_git = toks[toks.index("git") + 1:]
-    if "push" in after_git:
-        args = after_git[after_git.index("push") + 1:]
-        for a in args:
-            if a in ("-f", "--force", "--mirror", "--delete", "-d") or a.startswith("--force") or (
-                a.startswith("-") and not a.startswith("--") and "f" in a[1:]
-            ):
-                raise Blocked("force/mirror/delete pushes are not allowed")
-            if a.startswith("+"):
-                raise Blocked("force-push refspecs (+ref) are not allowed")
-            ref = a.split(":")[-1]
-            if ref in ("main", "master", "refs/heads/main", "refs/heads/master"):
-                raise Blocked("pushing directly to main/master is not allowed; open a PR")
-    if "clean" in after_git:
-        flags = "".join(a[1:] for a in after_git[after_git.index("clean") + 1:] if a.startswith("-") and not a.startswith("--"))
-        long_force = "--force" in after_git
-        if ("f" in flags or long_force) and ("d" in flags or "x" in flags):
+    config: list[str] = []
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] in GIT_OPTS_WITH_VALUE:
+            if args[i] == "-c" and i + 1 < len(args):
+                config.append(args[i + 1])
+            i += 2
+        else:
+            i += 1
+    sub, rest = (args[i], args[i + 1:]) if i < len(args) else ("", [])
+    if sub in ("push", "send-pack") and pipeline_agent():
+        raise Blocked("agents do not push; the orchestrator pushes the branch and opens the PR")
+    if sub == "push":
+        if any(a in ("-f", "--force", "--mirror", "--delete", "-d", "--all") or a.startswith("--force")
+               or (a.startswith("-") and not a.startswith("--") and "f" in a[1:]) or a.startswith("+") for a in rest):
+            raise Blocked("force/mirror/delete/all pushes are not allowed")
+        if PROTECTED_BRANCHES & set(_push_destinations(rest)):
+            raise Blocked("pushing directly to main/master is not allowed; open a PR")
+    if sub == "clean":
+        flags = "".join(a[1:] for a in rest if a.startswith("-") and not a.startswith("--"))
+        if ("f" in flags or "--force" in rest) and ("d" in flags or "x" in flags):
             raise Blocked("git clean -fd/-fx is not allowed")
+    if not pipeline_agent():
+        return
+    if sub == "credential" or sub.startswith("credential-"):
+        raise Blocked("git credential helpers expose GitHub tokens; not allowed")
+    if sub == "config":
+        if any(a in ("--global", "--system") for a in rest):
+            raise Blocked("git config --global/--system changes the operator's git setup; not allowed")
+        config += [a for a in rest if not a.startswith("-")][:1]
+    if any(GIT_BLOCKED_CONFIG.match(c) for c in config):
+        raise Blocked("setting git credential/alias/remote/push/hook config is not allowed")
+
+
+GH_BLOCKED = {("pr", "merge"), ("repo", "delete"), ("repo", "archive"), ("repo", "rename"), ("repo", "edit")}
+GH_BLOCKED_GROUPS = {"secret", "variable", "ssh-key", "gpg-key", "alias", "extension", "ext"}
+
+
+def check_gh(seg: str) -> None:
+    """gh may read; it may not print tokens, merge, delete, change secrets or write through the API."""
+    args = _command_args(words(seg), "gh")
+    if args is None or not pipeline_agent():
+        return
+    pos = [a for a in args if not a.startswith("-")]
+    group, action = (pos + ["", ""])[:2]
+    if group == "auth" and (action != "status" or any(a in ("-t", "--show-token") for a in args)):
+        raise Blocked("gh auth can print or change GitHub credentials; not allowed")
+    if (group, action) in GH_BLOCKED or group in GH_BLOCKED_GROUPS:
+        raise Blocked(f"gh {group} {action} is not allowed for agents")
+    if group == "api":
+        # the command is lowercased, so -X/-F arrive as -x/-f; fields without an explicit GET imply POST
+        method = ""
+        for j, a in enumerate(args):
+            if a in ("-x", "--method") and j + 1 < len(args):
+                method = args[j + 1]
+            elif a.startswith(("--method=", "-x")):
+                method = a.split("=", 1)[1] if a.startswith("--") else a[2:]
+        fields = any(a.startswith(("-f", "--field", "--raw-field", "--input")) for a in args)
+        if (method or ("post" if fields else "get")) != "get":
+            raise Blocked("gh api may only GET; writes go through the orchestrator")
+
+
+def check_home_paths(norm: str) -> None:
+    """The operator's shell/git/Claude Code config is off limits to Bash, by path, by name, or via cd ~."""
+    for tok in words(re.sub(r"[|;&()`=]", " ", norm)):
+        if is_sensitive_path(tok, OPERATOR_HOME_PATHS) or tok.rstrip("/").rsplit("/", 1)[-1] in HOME_DOTFILES:
+            raise Blocked(f"changing the operator's home config ({tok!r}) is not allowed")
+    for seg in segments(norm):
+        toks = words(seg)
+        if toks and toks[0] in ("cd", "pushd"):
+            target = toks[1] if len(toks) > 1 else "~"
+            try:
+                resolved = str(Path(os.path.expanduser(target.replace("${home}", "~").replace("$home", "~"))).resolve())
+            except (OSError, RuntimeError):
+                resolved = ""
+            if resolved.lower() in home_dirs() or target in ("~", "~/"):
+                raise Blocked("cd into the home directory is not allowed; stay in the project")
 
 
 def check_bash(command: str) -> None:
@@ -266,11 +451,14 @@ def check_bash(command: str) -> None:
             raise Blocked(f"access to secret env file {tok!r} is not allowed (use .env.sample)")
         if is_sensitive_path(tok):
             raise Blocked(f"access to credential path {tok!r} is not allowed")
+    if pipeline_agent():
+        check_home_paths(norm)
     check_network(command)
     for seg in segments(norm):
         check_rm(seg)
         check_find(seg)
         check_git(seg)
+        check_gh(seg)
         for pat, reason in DESTRUCTIVE_PATTERNS:
             if re.search(pat, seg):
                 raise Blocked(reason)
@@ -305,6 +493,36 @@ def check_file_tool(tool_name: str, tool_input: dict, root: Path, cwd: Path) -> 
             full = Path(os.path.realpath(p if p.is_absolute() else cwd / p))
             if full != root and root not in full.parents:
                 raise Blocked(f"write outside the project directory is not allowed: {full}")
+
+
+# ----------------------------------------------------------------------------- web / MCP tools
+URL_KEY = re.compile(r"(url|uri|href|endpoint)$", re.I)
+SCHEME_URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"`)]*", re.I)
+
+
+def _strings(value: object, key: str = "") -> list[tuple[str, str]]:
+    if isinstance(value, str):
+        return [(key, value)]
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in _strings(v, str(k))]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v, key)]
+    return []
+
+
+def check_url_tool(tool_name: str, tool_input: dict) -> None:
+    """Everything that is not Bash or a file tool: WebSearch never, WebFetch and URL arguments loopback only.
+    Browser tools (Playwright MCP) run page JavaScript and type text, so every URL in any argument counts."""
+    if tool_name == "WebSearch":
+        raise Blocked("web search is not allowed; agents only test the local app")
+    browser = tool_name.startswith("mcp__") and ("browser" in tool_name or "playwright" in tool_name)
+    for key, val in _strings(tool_input):
+        urls = SCHEME_URL.findall(val) if browser else []
+        if URL_KEY.search(key):
+            urls.append(val)
+        for url in urls:
+            if not is_loopback_url(url):
+                raise Blocked(f"{tool_name} may only reach localhost, not {url[:80]!r}")
 
 
 # ----------------------------------------------------------------------------- logging + main
@@ -345,6 +563,8 @@ def decide(payload: object) -> None:
         check_bash(tool_input.get("command"))
     elif tool_name in PATH_TOOLS:
         check_file_tool(tool_name, tool_input, root, cwd)
+    elif pipeline_agent():
+        check_url_tool(tool_name, tool_input)
 
 
 def main() -> int:

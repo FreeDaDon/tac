@@ -70,6 +70,19 @@ def test_post_event_rejects_invalid_json(client: TestClient) -> None:
     assert r.status_code == 400
 
 
+@pytest.mark.parametrize("path", ["/api/events", "/api/hook-events"])
+@pytest.mark.parametrize("ctype", [None, "text/plain", "application/x-www-form-urlencoded", "multipart/form-data"])
+def test_post_requires_json_content_type(client: TestClient, path: str, ctype: str | None) -> None:
+    # a cross-site page can send these without a CORS preflight; only application/json needs one
+    headers = {"Origin": "https://evil.example"} | ({"Content-Type": ctype} if ctype else {})
+    r = client.post(path, content=json.dumps(EVENT).encode(), headers=headers)
+    assert r.status_code == 415
+    assert client.get("/api/events").json() == []
+    ok = client.post("/api/events", content=json.dumps(EVENT).encode(),
+                     headers={"Content-Type": "application/json; charset=utf-8"})
+    assert ok.status_code == 201
+
+
 def test_post_event_rejects_oversize(client: TestClient) -> None:
     big = {**EVENT, "message": "x" * (70 * 1024)}
     assert client.post("/api/events", json=big).status_code == 413

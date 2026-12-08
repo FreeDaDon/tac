@@ -147,10 +147,10 @@ def test_redteam_ignores_dependency_only_pyproject_change(tac_root: Path) -> Non
 
 
 # --------------------------------------------------------------------------- agent sandboxing
-def test_agent_env_has_no_github_or_jev_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_agent_env_has_no_github_or_jev_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for key in ("GITHUB_PAT", "OPENROUTER_API_KEY", "TYPESAFE_API_KEY", "ANTHROPIC_API_KEY", "TAC_DASHBOARD_TOKEN"):
         monkeypatch.setenv(key, "secret")
-    env = security.safe_subprocess_env()
+    env = security.safe_subprocess_env(tmp_path / "home")
     assert not {"GH_TOKEN", "GITHUB_PAT", "OPENROUTER_API_KEY", "TYPESAFE_API_KEY"} & set(env)
     code_env = security.untrusted_code_env()
     assert not {"ANTHROPIC_API_KEY", "TAC_DASHBOARD_TOKEN"} & set(code_env)
@@ -189,15 +189,16 @@ def test_e2e_pass_without_fresh_screenshot_is_rejected(tac_root: Path, tmp_path:
     def passed(shots: list[str]) -> E2ETestResult:
         return E2ETestResult(test_name="t", status="passed", test_path="t.md", screenshots=shots)
 
-    assert missing_evidence(passed([]), "ab12cd34", 0)
+    img = run_dir("ab12cd34") / "e2e_runner_0_0" / "img"
+    img.mkdir(parents=True)
+    assert missing_evidence(passed([]), img, 0)
     outside = tmp_path / "x.png"
-    outside.write_bytes(b"png")
-    assert "outside" in (missing_evidence(passed([str(outside)]), "ab12cd34", 0) or "")
-    shot = run_dir("ab12cd34") / "e2e" / "01.png"
-    shot.parent.mkdir(parents=True)
-    shot.write_bytes(b"png")
-    assert missing_evidence(passed([str(shot)]), "ab12cd34", shot.stat().st_mtime + 10)
-    assert missing_evidence(passed([str(shot)]), "ab12cd34", shot.stat().st_mtime - 1) is None
+    outside.write_bytes(b"\x89PNG\r\n\x1a\n")
+    assert "outside" in (missing_evidence(passed([str(outside)]), img, 0) or "")
+    shot = img / "01.png"
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n data")
+    assert missing_evidence(passed([str(shot)]), img, shot.stat().st_mtime + 10)
+    assert missing_evidence(passed([str(shot)]), img, shot.stat().st_mtime - 1) is None
 
 
 # --------------------------------------------------------------------------- shipping
@@ -240,9 +241,9 @@ def test_unrelated_label_does_not_relaunch(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_webhook_delivery_is_processed_once(tac_root: Path) -> None:
-    assert first_delivery("72d3162e-cc78-11e3-81ab-4c9367dc0958")
-    assert not first_delivery("72d3162e-cc78-11e3-81ab-4c9367dc0958")
-    assert not first_delivery("")
+    assert first_delivery(b'{"action": "labeled"}')
+    assert not first_delivery(b'{"action": "labeled"}')
+    assert first_delivery(b'{"action": "opened"}')
 
 
 def test_concurrency_cap_and_issue_dedup_span_processes(tac_root: Path) -> None:
@@ -333,6 +334,7 @@ def test_secret_gate_ignores_the_worktree_allowlist(tac_root: Path) -> None:
     from adws.adw_modules.gates import run_secret_scan
 
     wt = tac_root / "trees" / "ab12cd34"
+    git(tac_root, "worktree", "add", "-q", "-b", "feature-secret", str(wt))
     (wt / "src").mkdir(parents=True)
     (wt / "src" / "client.py").write_text(SECRET)
     (wt / ".secretsallow").write_text("src/**\n")

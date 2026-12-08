@@ -4,6 +4,9 @@
 See adw_ship_iso.py for the locks. With TAC_ZTE_ENABLED unset this runs the whole pipeline and
 stops at a reviewed PR, printing exactly which locks stayed closed.
 
+Ship trusts only gate verdicts this process produced, so a --resume run (whose earlier verdicts come
+from state.json on disk) stops at a reviewed PR too: re-run from the start to ship.
+
 Usage: uv run adws/adw_sdlc_zte_iso.py --issue 42 [--model-set heavy]
 """
 

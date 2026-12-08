@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Protocol
 
 from . import telemetry
-from .budget import Budget, BudgetExceeded, default_budget_usd, record_usage, spent
+from .budget import Budget, BudgetExceeded, default_budget_usd, record_usage, run_budget_usd, spent
 from .cache import PromptCache
 from .data_types import RETRYABLE, AgentRequest, AgentResponse, RetryCode, Usage
 from .model_router import route
@@ -102,48 +102,79 @@ def pinned_settings(adw_id: str) -> Path:
     return path
 
 
+# Tools an analyst of untrusted input never needs: it reads its input files and answers in text.
+READ_ONLY_DENIED_TOOLS = "Bash,Write,Edit,MultiEdit,NotebookEdit,WebFetch,WebSearch,mcp__*"
+
+
+def scratch_dir(adw_id: str, agent_name: str) -> Path:
+    """An empty working directory for an agent that has no worktree. Never the main checkout:
+    an agent started there could edit the hooks, the orchestrator and the settings every later
+    run trusts."""
+    path = _output_dir(adw_id, agent_name) / "scratch"
+    path.mkdir(exist_ok=True)
+    return path
+
+
+def agent_home(adw_id: str) -> Path:
+    """The agent's HOME: empty apart from the Claude login the agent runs on (only when there is
+    no ANTHROPIC_API_KEY). No gh, git, ssh or cloud credentials, no operator settings."""
+    home = run_dir(adw_id) / "home"
+    creds = Path.home() / ".claude" / ".credentials.json"
+    target = home / ".claude" / ".credentials.json"
+    if not os.getenv("ANTHROPIC_API_KEY") and creds.is_file() and not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(creds.read_bytes())
+        target.chmod(0o600)
+    return home
+
+
 class ClaudeRunner:
     def run(self, request: AgentRequest, prompt: str, model: str, output_dir: Path) -> AgentResponse:
+        if not request.working_dir:
+            raise ValueError("ClaudeRunner needs a working_dir (execute_template supplies a scratch dir)")
         cmd = [CLAUDE_PATH, "-p", "--model", model, "--output-format", "stream-json", "--verbose",
                "--setting-sources", "user", "--settings", str(pinned_settings(request.adw_id)),
                "--strict-mcp-config"]
-        cwd = request.working_dir or str(project_root())
         mcp = project_root() / ".mcp.json"
-        if mcp.exists():
+        if request.read_only:
+            cmd += ["--disallowedTools", READ_ONLY_DENIED_TOOLS]
+        elif mcp.exists():
             cmd += ["--mcp-config", str(mcp)]
         # the run's own artifact dir (inputs, screenshots) lives in the main checkout, outside the worktree
         cmd += ["--add-dir", str(run_dir(request.adw_id))]
         if request.max_budget_usd is not None:
             cmd += ["--max-budget-usd", f"{max(request.max_budget_usd, 0.01):.2f}"]
-        if skip_permissions_allowed(request.working_dir, request.adw_id):
+        if not request.read_only and skip_permissions_allowed(request.working_dir, request.adw_id):
             cmd.append("--dangerously-skip-permissions")
         else:
             cmd += ["--permission-mode", "acceptEdits"]
 
         raw_path = output_dir / "raw_output.jsonl"
         timeout = request.timeout_s or DEFAULT_TIMEOUT_S
-        with open(raw_path, "w") as out:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=out,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=cwd,
-                env=safe_subprocess_env(),
-                start_new_session=True,
+        # Output comes through a pipe, not a file in the agent-writable run dir: the result line
+        # (success, cost) cannot be rewritten by the agent or by a process it left behind.
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=request.working_dir,
+            env={**safe_subprocess_env(agent_home(request.adw_id)), "TAC_AGENT_RUN": request.adw_id},
+            start_new_session=True,
+        )
+        try:
+            raw, stderr = proc.communicate(input=prompt, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            return AgentResponse(
+                output=f"agent timed out after {timeout}s", success=False,
+                retry_code=RetryCode.TIMEOUT_ERROR, model=model,
             )
-            try:
-                _, stderr = proc.communicate(input=prompt, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-                return AgentResponse(
-                    output=f"agent timed out after {timeout}s", success=False,
-                    retry_code=RetryCode.TIMEOUT_ERROR, model=model,
-                )
+        raw_path.write_text(raw)
 
-        result, _ = parse_stream_json(raw_path.read_text())
+        result, _ = parse_stream_json(raw)
         if result is None:
             return AgentResponse(
                 output=f"no result message from claude (exit {proc.returncode}): {stderr[-500:]}",
@@ -214,7 +245,7 @@ def execute_template(request: AgentRequest, runner: Runner | None = None) -> Age
     runner = runner or get_runner()
     state = ADWState.load(request.adw_id)
     model_set = state.data.model_set if state else "base"
-    budget = Budget(state.data.budget_usd if state else default_budget_usd(), spent(request.adw_id))
+    budget = Budget(run_budget_usd(state.data.budget_usd) if state else default_budget_usd(), spent(request.adw_id))
 
     try:
         budget.check()
@@ -240,6 +271,9 @@ def execute_template(request: AgentRequest, runner: Runner | None = None) -> Age
                            agent=request.agent_name, model=model, cached=True)
             return hit
 
+    if not request.working_dir:
+        request = request.model_copy(update={"working_dir": str(scratch_dir(request.adw_id, request.agent_name)),
+                                             "read_only": True})
     if budget.limit_usd > 0:
         request = request.model_copy(update={"max_budget_usd": round(budget.limit_usd - budget.spent.cost_usd, 4)})
     started = time.monotonic()

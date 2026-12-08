@@ -15,23 +15,37 @@ from typing import Any, Literal
 
 from .agent import execute_template, write_input_file
 from .data_types import AgentRequest, GateResult, GateStatus, RedTeamFinding, RedTeamResult
-from .git_ops import base_ref, branch_diff, changed_files
+from .git_ops import base_ref, branch_diff, changed_files, run_git
 from .jev import triage_findings
 from .security import fence_untrusted, untrusted_code_env
 from .utils import parse_json
 
 _SKIP_MARKERS = re.compile(
-    r"^\+.*(@pytest\.mark\.(skip|xfail)|@unittest\.skip|pytest\.skip\(|\.skip\(|it\.skip\(|describe\.skip\(|"
-    r"#\s*type:\s*ignore|#\s*noqa|eslint-disable|@ts-ignore|--no-verify)"
+    r"^\+.*(@pytest\.mark\.(skip|xfail)|@unittest\.skip|pytest\.(skip|xfail|importorskip)\(|\.skip\(|"
+    r"\b(it|test|describe|suite|bench)\.(skip|only|todo|fails|skipIf|runIf|concurrent\.skip|concurrent\.only)\b|"
+    r"\b(xit|xdescribe|xtest|fit|fdescribe)\(|"
+    r"#\s*type:\s*ignore|#\s*noqa|#\s*ruff\s*:\s*noqa|#\s*mypy\s*:|#\s*pyright\s*:|#\s*pragma:\s*no\s*cover|"
+    r"eslint-disable|@ts-ignore|@ts-nocheck|@ts-expect-error|--no-verify|allowOnly|passWithNoTests)"
 )
 _TEST_FILE = re.compile(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*_test\.py$|[^/]*\.(test|spec)\.[jt]s$)")
+# Any pytest hook or plugin an agent adds can rewrite outcomes (pytest_runtest_makereport,
+# pytest_pyfunc_call, ...), so every one is flagged, not a list of known-bad names.
 _COLLECTION_HOOKS = re.compile(
-    r"^\+.*\b(pytest_collection_modifyitems|pytest_ignore_collect|pytest_deselected|collect_ignore(_glob)?)\b")
+    r"^\+.*(\bdef\s+pytest_\w+|\bpytest_plugins\b|\bhookimpl\b|\bhookwrapper\b|\bcollect_ignore(_glob)?\b|"
+    r"\bpytest_\w+\s*=)")
 # Guardrails an agent must never edit: its own prompts/hooks/settings, agent instructions, MCP
 # servers, and CI (lock 5 trusts CI). The documenter's conditional_docs entry is the one exception.
 PROTECTED_PATHS = re.compile(
     r"^(\.claude/(?!commands/conditional_docs\.md$)|\.github/|\.mcp\.json$|(.*/)?(CLAUDE|AGENTS)\.md$|\.secretsallow$)")
 GATE_CONFIG_SECTIONS = ("pytest", "ruff", "mypy", "tac", "coverage")
+# Files a check tool reads besides pyproject.toml/package.json, each able to override or weaken it,
+# plus Python startup hooks that run inside every gate's interpreter.
+GATE_CONFIG_FILES = re.compile(
+    r"(^|/)(pytest\.ini|\.pytest\.ini|mypy\.ini|\.mypy\.ini|ruff\.toml|\.ruff\.toml|setup\.cfg|tox\.ini|"
+    r"\.coveragerc|conftest\.py|sitecustomize\.py|usercustomize\.py|[^/]*\.pth|"
+    r"(vite|vitest)\.(config|workspace)\.[cm]?[jt]s|tsconfig[^/]*\.json|\.eslintrc[^/]*|eslint\.config\.[cm]?[jt]s|"
+    r"\.npmrc|\.mocharc[^/]*|jest\.config\.[cm]?[jt]s)$")
+MAX_DIFF_CHARS = 200_000
 GATE_SCRIPTS = ("build", "test", "typecheck", "lint")
 
 
@@ -76,7 +90,7 @@ def detect_protected_changes(files: list[str]) -> list[RedTeamFinding]:
 
 
 def _show(cwd: str | Path, ref: str, path: str) -> str | None:
-    proc = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=str(cwd), capture_output=True, text=True, timeout=60)
+    proc = run_git("show", "--no-textconv", f"{ref}:{path}", cwd=cwd, timeout=60)
     return proc.stdout if proc.returncode == 0 else None
 
 
@@ -101,6 +115,11 @@ def detect_gate_config_drift(cwd: str | Path, files: list[str]) -> list[RedTeamF
     findings = []
     for f in files:
         name = f.rsplit("/", 1)[-1]
+        if GATE_CONFIG_FILES.search(f):
+            findings.append(RedTeamFinding(title="Gate configuration file changed", severity="high", file=f,
+                                           category="spec_cheating", source="scanner",
+                                           detail="This file changes how lint, type, test or build checks run."))
+            continue
         if name == "pyproject.toml":
             old, new = _toml_tool(_show(cwd, base, f)), _toml_tool(_show(cwd, "HEAD", f))
             changed = [k for k in GATE_CONFIG_SECTIONS if old.get(k) != new.get(k)]
@@ -145,6 +164,12 @@ def run_redteam(adw_id: str, working_dir: str, spec_file: str, use_agent: bool =
     files = changed_files(working_dir)
     scanner = (detect_test_tampering(diff) + detect_protected_changes(files)
                + detect_gate_config_drift(working_dir, files) + ruff_security_scan(working_dir, files))
+    if len(diff) > MAX_DIFF_CHARS:
+        # the scanners above read every line; the reviewer agent cannot, so the gate cannot pass
+        scanner.append(RedTeamFinding(
+            title="Diff too large for a complete adversarial review", severity="high", category="tooling",
+            detail=f"{len(diff)} characters; the reviewer reads the first {MAX_DIFF_CHARS}. Split the change.",
+            source="scanner"))
     # Advisory only: re-orders what the agent reads first, never adds/drops/reclassifies a
     # finding. Falls back to original order if Jev triage errors (jev.triage_findings no-ops safely).
     scanner = [f for f, _ in triage_findings(scanner)]
@@ -152,12 +177,13 @@ def run_redteam(adw_id: str, working_dir: str, spec_file: str, use_agent: bool =
 
     if use_agent and diff.strip():
         diff_path = write_input_file(adw_id, "redteam_diff.patch",
-                                     fence_untrusted(diff, "branch_diff", max_chars=len(diff) + 1))
+                                     fence_untrusted(diff, "branch_diff", max_chars=MAX_DIFF_CHARS))
         scan_path = write_input_file(adw_id, "redteam_scanner.json",
                                      json.dumps([f.model_dump() for f in scanner], indent=2))
         resp = execute_template(AgentRequest(
             adw_id=adw_id, agent_name="red_team", slash_command="/redteam",
-            args=[adw_id, diff_path, spec_file or "", scan_path], working_dir=working_dir, allow_cache=True,
+            args=[adw_id, diff_path, spec_file or "", scan_path], working_dir=working_dir, read_only=True,
+            allow_cache=True,
         ))
         if not resp.success:
             return GateResult(name="redteam", status="error", detail=f"red-team agent failed: {resp.output[:500]}"), result

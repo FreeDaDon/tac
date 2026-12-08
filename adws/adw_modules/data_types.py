@@ -62,7 +62,8 @@ class AgentRequest(BaseModel):
     agent_name: str
     slash_command: str
     args: list[str] = Field(default_factory=list)
-    working_dir: str | None = None
+    working_dir: str | None = None  # None -> an empty scratch dir, and the agent is read_only
+    read_only: bool = False  # no Bash, file edits, web or MCP tools: analysts of untrusted input
     model: ModelName | None = None  # None -> model router decides
     allow_cache: bool = False
     timeout_s: int | None = None

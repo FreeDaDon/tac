@@ -13,9 +13,11 @@ auto-merge locked until each of the following is true.
 | 3 | Every required gate passed on the commit being merged | `lint, types, unit, client, e2e, spec_review, redteam, secret_scan`, read from the persisted `GateReport`, not from the presence of state fields (the tac-7 bug). Each verdict carries the commit it judged; a later code change (anything outside `[tool.tac].post_gate_paths`, by default the documenter's files) makes it stale. The merge uses `--match-head-commit`, so a push after the checks ran cannot be merged. |
 | 4 | E2E not skipped, budget not exhausted | A skipped check is not a passed check. |
 | 5 | The PR exists and its CI checks are green | GitHub is the last independent verifier. The merge is a server-side squash, and your local checkout is never touched. |
+| 6 | Every verdict was produced by the shipping process | `state.json` is reachable by an agent's shell, so `ship_blockers` trusts a persisted verdict only if this process stamped it (`gates.unattested_gates`). Zero-Touch therefore ships only from `adw_sdlc_zte_iso.py` run in one go, never after `--resume` or from a standalone `adw_ship_iso.py`. |
 
-Triggering ZTE from GitHub additionally requires an allowlisted author **and** the `tac:zte`
-label (`trigger_webhook.decide`).
+Triggering ZTE from GitHub additionally requires that the issue author **and** the person who
+added the `tac:zte` label are both allowlisted, that `tac:zte` is the label just added, and that
+the issue text is unchanged since then (`trigger_webhook.decide`, `--issue-sha256`).
 
 ## Graduation ladder (from TAC-7)
 

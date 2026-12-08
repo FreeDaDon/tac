@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -52,9 +53,18 @@ def gh(*args: str, timeout: int = 60) -> str:
     return proc.stdout
 
 
-def fetch_issue(number: str) -> IssuePayload:
+def issue_digest(title: str, body: str | None) -> str:
+    """sha256 of an issue's raw title and body (CRLF normalized): pins the text a trusted user approved."""
+    pair = [(title or "").replace("\r\n", "\n"), (body or "").replace("\r\n", "\n")]
+    return hashlib.sha256(json.dumps(pair).encode()).hexdigest()
+
+
+def fetch_issue(number: str, expected_sha256: str | None = None) -> IssuePayload:
+    """Fetch an issue. With expected_sha256 (pinned by the trigger), refuse text edited since approval."""
     num = validate_issue_number(number)
     data = json.loads(gh("issue", "view", num, "-R", repo_path(), "--json", "number,title,body,author,labels"))
+    if expected_sha256 and issue_digest(data.get("title", ""), data.get("body")) != expected_sha256:
+        raise GitHubError(f"issue #{num} changed after it was approved to run; re-trigger it to run the new text")
     return IssuePayload(
         number=str(data["number"]),
         title=sanitize_untrusted(data.get("title", ""), 300),
@@ -62,6 +72,19 @@ def fetch_issue(number: str) -> IssuePayload:
         author=(data.get("author") or {}).get("login", ""),
         labels=[lbl["name"] for lbl in data.get("labels", [])],
     )
+
+
+def label_actor(number: str, label: str) -> str:
+    """Login of whoever most recently applied `label` to the issue, or '' if nobody did."""
+    out = gh("api", "--paginate", f"repos/{repo_path()}/issues/{validate_issue_number(number)}/events",
+             "--jq", '.[] | select(.event == "labeled") | {label: .label.name, actor: .actor.login}')
+    actor = ""
+    for line in out.splitlines():
+        if line.strip():
+            event = json.loads(line)
+            if event.get("label") == label:
+                actor = event.get("actor") or ""
+    return actor
 
 
 def comment(number: str, adw_id: str, body: str) -> None:

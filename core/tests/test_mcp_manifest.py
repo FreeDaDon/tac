@@ -135,3 +135,66 @@ def test_require_audience_option_parses_booleans(tmp_path, value, flagged):
     assert ("MCP-AUDIENCE-MISSING" in _by_rule(report)) is flagged
     with pytest.raises(ValueError):
         manifest.analyze_file(path, require_audience="maybe")
+
+
+BASE = {"name": "docs-search", "version": "1.4.2", "url": "https://docs-mcp.corp.example.com:8443/mcp",
+        "repository": "https://git.corp.example.com/platform/docs-mcp", "publisher": "platform-team",
+        "auth": {"type": "oauth2", "flow": "authorization_code", "pkce": True, "scopes": ["docs.read"]},
+        "governance": {"approved_groups": ["grp-ai-docs-dev"]},
+        "tools": [{"name": "search_docs", "description": "Search the docs index.", "requiredScopes": ["docs.read"],
+                   "annotations": {"readOnlyHint": True, "openWorldHint": False}}]}
+
+
+def _high_rules(tmp_path, **changes):
+    data = json.loads(json.dumps(BASE))
+    if "scopes" in changes:
+        data["auth"]["scopes"] = data["tools"][0]["requiredScopes"] = changes.pop("scopes")
+    data.update(changes)
+    path = tmp_path / "m.json"
+    path.write_text(json.dumps(data))
+    return {f.rule_id for f in manifest.analyze_file(path).findings if f.severity in ("high", "critical")}
+
+
+def test_terraform_accepted_manifest_has_no_high_findings(tmp_path):
+    assert _high_rules(tmp_path) == set()
+
+
+@pytest.mark.parametrize("scope", [
+    "admin:org", "*.read", "files.*", "org.admin.read", "user.all", "https://www.googleapis.com/auth/cloud-platform/",
+    "https://graph.microsoft.com/.default", "https://mail.google.com/", "https://www.googleapis.com/auth/drive",
+    " Admin:Org ",
+])
+def test_scopes_the_terraform_module_refuses_are_broad(tmp_path, scope):
+    assert "MCP-SCOPE-BROAD" in _high_rules(tmp_path, scopes=[scope])
+
+
+@pytest.mark.parametrize("scope", ["docs.read", "repo:status", "https://www.googleapis.com/auth/drive.readonly"])
+def test_narrow_scopes_are_not_broad(tmp_path, scope):
+    assert "MCP-SCOPE-BROAD" not in _high_rules(tmp_path, scopes=[scope])
+
+
+@pytest.mark.parametrize(("url", "rule"), [
+    ("ws://docs.example.com/mcp", "MCP-TRANSPORT-PLAINTEXT"),
+    ("wss://docs.example.com/mcp", "MCP-TRANSPORT-PLAINTEXT"),
+    ("http://localhost:8080/mcp", "MCP-TRANSPORT-PLAINTEXT"),
+    ("https://169.254.169.254/computeMetadata/v1/", "MCP-ENDPOINT-HOST"),
+    ("https://localhost/mcp", "MCP-ENDPOINT-HOST"),
+    ("https://LOCALHOST.localdomain/mcp", "MCP-ENDPOINT-HOST"),
+    ("https://metadata.google.internal/mcp", "MCP-ENDPOINT-HOST"),
+    ("https://[::1]/mcp", "MCP-ENDPOINT-HOST"),
+    ("https://2130706433/mcp", "MCP-ENDPOINT-HOST"),
+    ("https://docs.example.com@10.0.0.5/mcp", "MCP-ENDPOINT-HOST"),
+    ("https://intranet/mcp", "MCP-ENDPOINT-HOST"),
+])
+def test_urls_the_terraform_module_refuses_are_high(tmp_path, url, rule):
+    assert rule in _high_rules(tmp_path, url=url)
+
+
+def test_yaml_loader_refuses_aliases(tmp_path):
+    from core.loaders import YamlAliasError, load_structured, safe_load_yaml
+
+    assert safe_load_yaml("a: &x 1\nb: 2\n") == {"a": 1, "b": 2}  # an anchor alone is harmless
+    path = tmp_path / "m.yaml"
+    path.write_text("a: &x [1, 2]\nb: *x\n")
+    with pytest.raises(YamlAliasError):
+        load_structured(path)

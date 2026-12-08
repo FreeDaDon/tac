@@ -21,6 +21,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .data_types import AgentResponse
+from .git_ops import GitError, run_git
 from .utils import agent_dir, env_flag
 
 CACHEABLE_COMMANDS = {"/classify_issue", "/generate_branch_name", "/review", "/redteam"}
@@ -45,11 +46,11 @@ def tree_hash(working_dir: str | None) -> str:
         return ""
     h = hashlib.sha256()
     try:
-        for argv in (["git", "rev-parse", "HEAD^{tree}"], ["git", "diff", "HEAD"]):
-            h.update(subprocess.run(argv, cwd=working_dir, capture_output=True, timeout=30).stdout)
-        untracked = subprocess.run(["git", "ls-files", "-z", "--others", "--exclude-standard"], cwd=working_dir,
-                                   capture_output=True, timeout=30).stdout.split(b"\0")
-    except (OSError, subprocess.SubprocessError):
+        for argv in (["rev-parse", "HEAD^{tree}"], ["diff", "--no-ext-diff", "--no-textconv", "HEAD"]):
+            h.update(run_git(*argv, cwd=working_dir, timeout=30, text=False).stdout)
+        untracked = run_git("ls-files", "-z", "--others", "--exclude-standard", cwd=working_dir,
+                            timeout=30, text=False).stdout.split(b"\0")
+    except (OSError, subprocess.SubprocessError, GitError):
         return ""
     for rel in filter(None, untracked):
         h.update(rel)

@@ -17,7 +17,7 @@ from . import github, telemetry
 from .agent import execute_template, write_input_file
 from .budget import record_usage
 from .data_types import AgentRequest, IssueClass, IssuePayload
-from .git_ops import commit_all, has_remote, push_branch
+from .git_ops import commit_all, git, has_remote, push_branch
 from .jev import JevClient, JevError, cost_of, live_provider
 from .memory import format_for_prompt, relevant
 from .security import SecurityError, fence_untrusted, resolve_inside, sanitize_untrusted, validate_branch_name
@@ -78,11 +78,12 @@ def load_issue_file(path: str | Path) -> IssuePayload:
                         body=sanitize_untrusted(body), author="local")
 
 
-def load_issue(issue_number: str | None, issue_file: str | None) -> IssuePayload:
+def load_issue(issue_number: str | None, issue_file: str | None, issue_sha256: str | None = None) -> IssuePayload:
+    """issue_sha256 is the digest a trigger pinned when a trusted user approved the issue text."""
     if issue_file:
         return load_issue_file(issue_file)
     if issue_number:
-        return github.fetch_issue(issue_number)
+        return github.fetch_issue(issue_number, issue_sha256)
     raise WorkflowError("provide --issue or --issue-file")
 
 
@@ -169,12 +170,22 @@ def implement_plan(state: ADWState, plan_rel: str, agent_name: str = "sdlc_imple
 
 
 def commit(state: ADWState, agent_name: str, fallback: str) -> bool:
-    """Commit worktree changes with an agent-written (validated) message."""
+    """Commit worktree changes with an agent-written (validated) message.
+
+    The orchestrator stages and diffs; the message writer is a read-only agent that gets the diff
+    as a file, so it needs no shell in the worktree."""
     wt = state.working_dir()
+    git("add", "-A", cwd=wt)
+    stat = git("diff", "--cached", "--stat", cwd=wt)
+    if not stat:
+        return False
+    diff = git("diff", "--cached", "--no-ext-diff", "--no-textconv", cwd=wt)[:30_000]
+    diff_file = write_input_file(state.adw_id, f"{agent_name}_commit_diff.md",
+                                 fence_untrusted(f"{stat}\n\n{diff}", "staged_diff", max_chars=40_000))
     issue_file = str(Path(state.dir) / "inputs" / "issue.md")
     try:
         msg = _run(state, f"{agent_name}_committer", "/commit",
-                   [agent_name, state.data.issue_class or "/chore", issue_file])
+                   [agent_name, state.data.issue_class or "/chore", issue_file, diff_file])
         msg = re.sub(r"[^\w .,:()/'-]", "", msg.splitlines()[0])[:72] or fallback
     except WorkflowError:
         msg = fallback

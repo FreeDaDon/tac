@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .data_types import GateReport, GateResult, GateStatus, TestResult
-from .git_ops import git
+from .git_ops import git, run_git
 from .security import untrusted_code_env
 from .utils import project_root
 
@@ -41,10 +41,22 @@ def head_sha(cwd: str | Path) -> str:
     return git("rev-parse", "HEAD", cwd=cwd, check=False)
 
 
+# Verdicts this process produced, as (name, status, head_sha). state.json sits where an agent's shell
+# can rewrite it, so Zero-Touch shipping trusts a persisted verdict only if this process recorded it.
+_attested: set[tuple[str, str, str]] = set()
+
+
 def stamp(gate: GateResult, cwd: str | Path) -> GateResult:
     """Bind a verdict to the commit it judged, so a later commit makes it stale. Call it after the
     phase commits whatever it tested; a verdict on a dirty tree belongs to the commit that records it."""
-    return gate.model_copy(update={"head_sha": head_sha(cwd)})
+    stamped = gate.model_copy(update={"head_sha": head_sha(cwd)})
+    _attested.add((stamped.name, stamped.status, stamped.head_sha or ""))
+    return stamped
+
+
+def unattested_gates(report: GateReport, names: list[str] | tuple[str, ...]) -> list[str]:
+    """Gates whose persisted verdict this process did not produce (forged, or from another process)."""
+    return [n for n in names if (g := report.get(n)) is not None and (g.name, g.status, g.head_sha or "") not in _attested]
 
 
 def stale_gates(report: GateReport, cwd: str | Path, names: list[str] | tuple[str, ...]) -> list[str]:
@@ -59,8 +71,7 @@ def stale_gates(report: GateReport, cwd: str | Path, names: list[str] | tuple[st
         if not gate.head_sha:
             stale.append(name)
             continue
-        proc = subprocess.run(["git", "diff", "--name-only", gate.head_sha, "HEAD"], cwd=str(cwd),
-                              capture_output=True, text=True, timeout=60)
+        proc = run_git("diff", "--name-only", "--no-renames", gate.head_sha, "HEAD", cwd=cwd, timeout=60)
         changed = proc.stdout.split()
         if proc.returncode != 0 or any(not any(fnmatch(f, pat) for pat in allowed) for f in changed):
             stale.append(name)
