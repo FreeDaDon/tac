@@ -64,8 +64,9 @@ def test_sample_repo_detects_planted_secrets_without_allowlist(fixtures):
     assert report.pack == "swe" and report.tool == "secret_scan"
     found = {(f.rule_id, f.location) for f in report.findings}
     assert found == {("SECRET-AWS-ACCESS-KEY", "src/config.py:4"),
-                     ("SECRET-GENERIC-HIGH-ENTROPY", "src/client.py:2")}
-    assert report.metrics["files_skipped"] == 1  # logo.bin (binary)
+                     ("SECRET-GENERIC-HIGH-ENTROPY", "src/client.py:2"),
+                     ("SECRET-AWS-ACCESS-KEY", "logo.bin:1")}  # binaries are scanned: a null byte is no hiding place
+    assert report.metrics["files_skipped"] == 0
     for f in report.findings:
         dumped = f.model_dump_json()
         assert "FAKEFAKEFAKE1234" not in dumped and "Vw9Xp4Tn6Yb3" not in dumped
@@ -76,7 +77,7 @@ def test_sample_repo_detects_planted_secrets_without_allowlist(fixtures):
 def test_repo_allowlist_suppresses_fixtures(fixtures):
     report = analyze_file(fixtures / "swe" / "sample_repo", allowlist=fixtures.parent.parent / ".secretsallow")
     assert report.findings == []
-    assert report.metrics["suppressed"] == 2
+    assert report.metrics["suppressed"] == report.metrics["suppressed_by_fingerprint"] == 3
     assert report.metrics["allowlist"].endswith(".secretsallow")
 
 
@@ -157,3 +158,52 @@ def test_wildcard_only_globs_are_ignored_and_suppression_is_counted(tmp_path: Pa
     report = analyze_file(tmp_path)
     assert report.findings == []
     assert (report.metrics["suppressed_by_fingerprint"], report.metrics["suppressed_by_glob"]) == (1, 0)
+
+
+ENV_SECRET = "Xk9pQ2mZ" + "r7Lw4vB8nT3sQ1aZ"
+
+
+def test_unquoted_env_style_secrets_are_high(tmp_path: Path):
+    for line in (f"API_KEY={ENV_SECRET}", f"export STRIPE_KEY=sk_live_{ENV_SECRET}", f"db_password: {ENV_SECRET}",
+                 f"GH_PAT={ENV_SECRET}", f"token = '{ENV_SECRET}'"):
+        assert [(m.rule_id, m.severity) for m in scan_text(line)] == [("SECRET-GENERIC-HIGH-ENTROPY", "high")], line
+    (tmp_path / "prod.env").write_text(f"API_KEY={ENV_SECRET}\n")
+    assert analyze_file(tmp_path, use_allowlist=False).max_severity == "high"
+
+
+def test_unquoted_placeholders_and_references_are_not_secrets():
+    for line in ("API_KEY=changeme", "API_KEY=xxx", "API_KEY=${API_KEY}", "API_KEY=<your-key>", "API_KEY=",
+                 'API_KEY=os.getenv("API_KEY")', 'token = os.environ["GH_TOKEN"]', "password = settings.DB_PASSWORD",
+                 "secret_key = get_secret_key_from_vault_123", "export GITHUB_TOKEN=$(gh auth token)",
+                 "token_url: https://oauth2.example.com/token", "API_KEY=your-api-key-here-123",
+                 "PRIMARY_KEY=ORDER_ID_COLUMN_NAME", "password: '{{ vault_pw }}'"):
+        assert scan_text(line) == [], line
+
+
+def test_env_sample_stays_clean():
+    repo = Path(__file__).resolve().parents[2]
+    assert analyze_file(repo / ".env.sample", use_allowlist=False).findings == []
+
+
+def test_binary_and_oversized_files_are_not_silently_skipped(tmp_path: Path):
+    (tmp_path / "blob.bin").write_bytes(b"\x00\x01" + FAKE_AWS.encode())
+    (tmp_path / "big.txt").write_text("x" * 2000)
+    (tmp_path / "node_modules" / "pkg").mkdir(parents=True)
+    (tmp_path / "node_modules" / "pkg" / "a.js").write_text(f"k = '{FAKE_AWS}'\n")
+    report = analyze_file(tmp_path, use_allowlist=False, max_bytes=1000)
+    assert {(f.rule_id, f.severity, f.location) for f in report.findings} == {
+        ("SECRET-AWS-ACCESS-KEY", "critical", "blob.bin:1"), ("SECRET-SCAN-SKIPPED", "medium", "big.txt")}
+    assert report.metrics["dirs_skipped"] == ["node_modules"]  # pruned for speed, listed rather than reported
+    (tmp_path / ".secretsallow").write_text("big.txt\n")
+    assert [f.rule_id for f in analyze_file(tmp_path, max_bytes=1000).findings] == ["SECRET-AWS-ACCESS-KEY"]
+
+
+def test_repo_allowlist_pins_fixture_values_not_paths(tmp_path: Path):
+    repo = Path(__file__).resolve().parents[2]
+    allow = parse_allowlist((repo / ".secretsallow").read_text())
+    assert allow.path_globs == () and allow.fingerprints
+    worktree = tmp_path / "wt"
+    (worktree / "core" / "fixtures" / "newpack").mkdir(parents=True)
+    (worktree / "core" / "fixtures" / "newpack" / "settings.py").write_text(f'GH="{FAKE_GH}"\n')
+    report = analyze_file(worktree, allowlist=repo / ".secretsallow", allowlist_root=worktree)
+    assert [f.rule_id for f in report.findings] == ["SECRET-GITHUB-TOKEN"]

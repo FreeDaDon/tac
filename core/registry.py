@@ -19,7 +19,7 @@ from core.export.sarif import to_sarif
 from core.gcp_sre import logs as sre_logs
 from core.gcp_sre import nodetrace, tfgcp
 from core.iam import audit, policy, rbac, revoke
-from core.loaders import load_structured
+from core.loaders import YamlAliasError, load_structured
 from core.mcp_gov import injection, manifest
 from core.security import sanitize, secret_scan, sql_security
 from core.security.secret_scan import SKIP_DIRS
@@ -119,20 +119,18 @@ def _detect_iam(path: Path) -> str | None:
     return None
 
 
-MCP_TEXT_SUFFIXES = frozenset({".md", ".txt", ".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".bash", ".json", ".yml", ".yaml",
-                               ".toml", ".ps1", ".rb", ".go", ".html", ".cfg", ".ini"})
-
-
 def _detect_mcp_gov(path: Path) -> str | None:
+    """Manifests go to mcp_manifest (as does YAML with aliases: the manifest loader refuses it, which fails closed);
+    every other file except media and lockfiles goes to connector_scan, whatever its extension."""
     if path.suffix.lower() in {".json", ".yml", ".yaml"}:
         try:
             if manifest.looks_like_manifest(load_structured(path)):
                 return "mcp_manifest"
+        except YamlAliasError:
+            return "mcp_manifest"
         except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
             pass
-    if path.suffix.lower() in MCP_TEXT_SUFFIXES or path.name.upper() in {"SKILL", "SKILL.MD", "DOCKERFILE"}:
-        return "connector_scan"
-    return None
+    return None if injection.skip(path) else "connector_scan"
 
 
 def _detect_gcp_sre(path: Path) -> str | None:
@@ -175,12 +173,15 @@ def detect_tool(pack: str, path: Path) -> str:
     return tool
 
 
-def iter_input_files(root: Path) -> Iterator[Path]:
-    """Regular files under `root`, skipping hidden/vendored directories, symlinks, and anything resolving outside it."""
+def iter_input_files(root: Path, include_hidden_and_vendored: bool = False) -> Iterator[Path]:
+    """Regular files under `root`, skipping symlinks and anything resolving outside it. Hidden and vendored paths
+    (`.x`, `dist/`, `node_modules/`, ...) are skipped too, unless `include_hidden_and_vendored`: then only `.git/` is."""
     real_root = root.resolve()
     for file in sorted(root.rglob("*")):
         rel = file.relative_to(root).parts
-        if any(p in SKIP_DIRS or p.startswith(".") for p in rel) or file.is_symlink() or not file.is_file():
+        skipped = (".git" in rel) if include_hidden_and_vendored else \
+            any(p in SKIP_DIRS or p.startswith(".") for p in rel)
+        if skipped or file.is_symlink() or not file.is_file():
             continue
         if file.resolve().is_relative_to(real_root):
             yield file
@@ -190,8 +191,9 @@ def _input_error(pack: str, tool: str, path: Path, exc: Exception) -> AnalysisRe
     return AnalysisReport(
         pack=pack, tool=tool, input=str(path), summary="input could not be analyzed",  # type: ignore[arg-type]
         findings=[Finding(rule_id="INPUT-ERROR", title=f"Could not analyze input: {type(exc).__name__}",
-                          severity="low", category="input", resource=str(path), location=str(path),
-                          evidence={"error": str(exc)[:500]}, recommendation="Check the file format.")],
+                          severity="high", category="input", resource=str(path), location=str(path),
+                          evidence={"error": str(exc)[:500]},
+                          recommendation="The file was not analyzed, so it fails closed. Fix the file format.")],
     )
 
 
@@ -213,10 +215,16 @@ def run_pack(pack: str, input_path: Path, tool: str | None = None, **opts: Any) 
 
     if not input_path.is_dir() or pack == "swe":
         chosen = tool or detect_tool(pack, input_path)
-        return [PACKS[pack].tools[chosen](input_path, **opts), *_companions(pack, chosen, input_path, tool, opts)]
+        try:
+            return [PACKS[pack].tools[chosen](input_path, **opts), *_companions(pack, chosen, input_path, tool, opts)]
+        except OSError:
+            raise  # an unreadable input path is a CLI error (exit 1), not a finding
+        except Exception as exc:  # an analyzer crash must not drop the file's findings silently: fail closed
+            return [_input_error(pack, chosen, input_path, exc)]
 
     reports = []
-    for file in iter_input_files(input_path):
+    # Connector intake must see `.mcp.json`, `.claude/`, `dist/` and `node_modules/`: that is where payloads hide.
+    for file in iter_input_files(input_path, include_hidden_and_vendored=pack == "mcp_gov"):
         try:
             detected = detect_tool(pack, file)
         except UnknownInputError:

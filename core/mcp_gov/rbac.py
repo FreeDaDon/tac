@@ -8,8 +8,10 @@ from typing import Any
 
 from core.common import Finding, FindingSeverity
 
-BROAD_SCOPE = re.compile(r"(?:^|[:/._-])(?:\*|admin|administrator|all|full[_-]?access|owner|root|superuser|cloud-platform)$"
-                         r"|\.all$|^\*$", re.IGNORECASE)
+# Mirrors the oauth_scopes validations of infra/terraform/modules/mcp-connector (keep the two in step).
+ADMIN_SCOPE = re.compile(r"(?:^|[.:/_-])(?:admin|administrator|all|full[_-]?access|owner|root|superuser)(?:$|[.:/_-])"
+                         r"|(?:^|[.:/_-])cloud-platform/?$|(?:^|/)\.default$")
+WHOLE_ACCOUNT_SCOPES = frozenset({"https://mail.google.com", "https://www.googleapis.com/auth/drive"})
 WRITE_SCOPE = re.compile(r"(?<!read)(?:write|edit|delete|admin|manage|modify|readwrite|full|send|create)", re.IGNORECASE)
 BROAD_AUDIENCE = frozenset({"*", "everyone", "all", "all-users", "allusers", "authenticated users", "domain users",
                             "all employees", "public", "anyone"})
@@ -44,6 +46,13 @@ class Rbac:
     remote: bool = False
 
 
+def is_broad_scope(scope: str) -> bool:
+    """A wildcard anywhere, an admin-class segment (`admin:org`, `x.all`), cloud-platform, Graph `.default`, or a
+    whole-account scope (full Gmail / Drive)."""
+    s = scope.strip().lower()
+    return "*" in s or bool(ADMIN_SCOPE.search(s)) or s.removesuffix("/") in WHOLE_ACCOUNT_SCOPES
+
+
 def _f(rule_id: str, severity: FindingSeverity, title: str, server: str, recommendation: str, **evidence: Any) -> Finding:
     return Finding(rule_id=rule_id, title=title, severity=severity, category="rbac", resource=server, location=server,
                    evidence=evidence, recommendation=recommendation)
@@ -53,7 +62,7 @@ def validate(rbac: Rbac, policy: RbacPolicy) -> list[Finding]:
     out: list[Finding] = []
     s = rbac.server
     for scope in rbac.scopes:
-        if BROAD_SCOPE.search(scope):
+        if is_broad_scope(scope):
             out.append(_f("MCP-SCOPE-BROAD", "high", f"Over-broad OAuth scope {scope!r}", s,
                           "Request the narrowest scope per capability; split write/admin behind a separate approved server.",
                           scope=scope))
@@ -75,7 +84,7 @@ def validate(rbac: Rbac, policy: RbacPolicy) -> list[Finding]:
             out.append(_f("MCP-SCOPE-MISSING", "low", "Tools require scopes that are not requested", s,
                           "Fix the manifest; the tool would fail authorization at runtime.",
                           missing=[{"tool": n, "scope": sc} for n, sc in missing]))
-    write_scopes = sorted(sc for sc in rbac.scopes if WRITE_SCOPE.search(sc) and not BROAD_SCOPE.search(sc))
+    write_scopes = sorted(sc for sc in rbac.scopes if WRITE_SCOPE.search(sc) and not is_broad_scope(sc))
     if rbac.tools and write_scopes and all(t.read_only or not t.mutating for t in rbac.tools):
         out.append(_f("MCP-SCOPE-WRITE-ON-READONLY", "medium", "Write-capable scopes requested but every tool is read-only", s,
                       "Request read-only scopes.", scopes=write_scopes))

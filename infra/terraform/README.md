@@ -15,7 +15,7 @@ variables --> validations + guard preconditions --> rendered/<env>/<name>.manife
 
 | Rule | Mirrors scanner id |
 |---|---|
-| Anything but HTTPS to a dotted DNS hostname. IP literals of every form (dotted, decimal, hex, octal, IPv6), a `user@` part, `localhost` variants and `metadata.google.internal` are refused, case-insensitively, in every environment | MCP-TRANSPORT-PLAINTEXT |
+| Anything but HTTPS to a dotted DNS hostname. IP literals of every form (dotted, decimal, hex, octal, IPv6), a `user@` part, `localhost` variants and `metadata.google.internal` are refused, case-insensitively, in every environment | MCP-TRANSPORT-PLAINTEXT (scheme) / MCP-ENDPOINT-HOST (host) |
 | Exact version, never `latest` | MCP-PKG-UNPINNED |
 | A `*` anywhere in a scope, an admin-class scope, `cloud-platform`, Graph `.default`, full Gmail or full Drive | MCP-SCOPE-BROAD |
 | Scope outside the IAM-approved allowlist | MCP-SCOPE-NOT-ALLOWED |

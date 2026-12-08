@@ -136,7 +136,8 @@ def test_claude_runner_timeout_kills(tac_root: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(agent, "CLAUDE_PATH", str(fake))
     out = tmp_path / "out"
     out.mkdir()
-    req = AgentRequest(adw_id="ab12cd34", agent_name="t", slash_command="/commit", timeout_s=1)
+    req = AgentRequest(adw_id="ab12cd34", agent_name="t", slash_command="/commit", timeout_s=1,
+                       working_dir=str(tmp_path))
     resp = agent.ClaudeRunner().run(req, "hi", "haiku", out)
     assert not resp.success and resp.retry_code == RetryCode.TIMEOUT_ERROR
 
@@ -183,7 +184,8 @@ def test_claude_runner_grants_run_dir(tac_root: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(agent, "CLAUDE_PATH", str(fake))
     out = tmp_path / "o"
     out.mkdir()
-    agent.ClaudeRunner().run(AgentRequest(adw_id="ab12cd34", agent_name="t", slash_command="/commit"), "hi", "haiku", out)
+    agent.ClaudeRunner().run(AgentRequest(adw_id="ab12cd34", agent_name="t", slash_command="/commit",
+                                          working_dir=str(tmp_path)), "hi", "haiku", out)
     assert f"--add-dir {tac_root / 'agent' / 'runs' / 'ab12cd34'}" in argv_file.read_text()
 
 

@@ -10,6 +10,8 @@ tasks.md format:
     - [❌ ab12cd34] failed: reason
 
 Each eligible task becomes a local issue file and an adw_sdlc_iso run (use {plan} tag for plan-only).
+A task is marked done only when every phase of its workflow passed (for adw_sdlc_iso that includes the
+final red-team phase), and failed when a phase failed or the run exited without finishing.
 
 Usage: uv run adws/adw_triggers/trigger_todone.py [--tasks tasks.md] [--interval 30] [--once]
 """
@@ -25,7 +27,8 @@ from pathlib import Path
 
 from adws.adw_modules.state import ADWState
 from adws.adw_modules.utils import make_adw_id, project_root, runs_dir
-from adws.adw_triggers.launcher import launch
+from adws.adw_sdlc_iso import PHASES
+from adws.adw_triggers.launcher import active_launches, launch
 
 TASK_RE = re.compile(r"^- \[(?P<mark>[^\]]*)\]\s*(?P<text>.*)$")
 TAG_RE = re.compile(r"\{(\w+)\}")
@@ -83,19 +86,21 @@ def set_mark(lines: list[str], task: Task, mark: str, suffix: str = "") -> None:
 
 
 def refresh_running(lines: list[str], queues: dict[str, list[Task]]) -> None:
+    live = {info.get("adw_id") for info in active_launches()}
     for tasks in queues.values():
         for t in tasks:
             if t.status != "running" or not t.adw_id:
                 continue
             state = ADWState.load(t.adw_id)
-            if not state:
-                continue
-            phases = state.data.phases
-            if any(s == "failed" for s in phases.values()):
-                failed = next(p for p, s in phases.items() if s == "failed")
+            phases = state.data.phases if state else {}
+            required = ("plan",) if "plan" in t.tags else PHASES
+            failed = next((p for p, s in phases.items() if s == "failed"), None)
+            if failed:
                 set_mark(lines, t, f"❌ {t.adw_id}", f" failed: {failed} phase")
-            elif phases.get("document") == "passed" or (("plan" in t.tags) and phases.get("plan") == "passed"):
+            elif all(phases.get(p) == "passed" for p in required):
                 set_mark(lines, t, f"✅ {t.adw_id}")
+            elif t.adw_id not in live:
+                set_mark(lines, t, f"❌ {t.adw_id}", " failed: run exited before finishing")
 
 
 def process(tasks_file: Path, max_concurrent: int = 3) -> list[str]:

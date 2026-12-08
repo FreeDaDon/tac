@@ -16,12 +16,17 @@ from typing import Any
 
 from core.common import SEVERITY_ORDER, AnalysisReport, Finding, FindingSeverity
 from core.security.sanitize import TAG_CHARS, find_suspicious_unicode, snippet
-from core.security.secret_scan import iter_files, read_text_file
+from core.security.secret_scan import is_binary_text, iter_files, read_text_file
 
 TOOL = "connector_scan"
 MAX_FINDINGS_PER_FILE = 200
-SKIP_SUFFIXES = (".lock", ".min.js", ".map", ".svg", ".png", ".jpg", ".gif", ".ico", ".woff", ".woff2", ".pdf")
+MAX_FILE_BYTES = 10_000_000  # bundled `dist/*.js` is often over 1 MB and must still be read
+SKIP_SUFFIXES = (".lock", ".min.js", ".map", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff",
+                 ".woff2", ".ttf", ".otf", ".pdf")
 SKIP_NAMES = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "uv.lock", "poetry.lock"})
+# Source/config files a connector reviewer reads as text. Extensionless files are treated the same (scripts, bins).
+TEXT_SUFFIXES = frozenset({".md", ".txt", ".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".bash", ".json", ".yml",
+                           ".yaml", ".toml", ".ps1", ".rb", ".go", ".html", ".cfg", ".ini"})
 
 
 @dataclass(frozen=True)
@@ -188,24 +193,41 @@ def scan_text(text: str, source: str, line_offset: int = 0, location_prefix: str
     return findings
 
 
-def _skip(path: Path) -> bool:
+def skip(path: Path) -> bool:
+    """Media and lockfiles: not reviewed as connector code."""
     name = path.name.lower()
     return name in SKIP_NAMES or name.endswith(SKIP_SUFFIXES)
 
 
+def _unreviewable(rel: str, file: Path, reason: str) -> Finding:
+    """A file whose content cannot be (fully) reviewed as text. HIGH when it has a source/config type or no
+    extension (it should be text, so hidden content is suspect), medium for other binary types (.so, .wasm, ...)."""
+    code_like = not file.suffix or file.suffix.lower() in TEXT_SUFFIXES
+    return _finding("SUP-UNREVIEWABLE-FILE", "high" if code_like else "medium", "supply-chain",
+                    f"File content cannot be fully reviewed ({reason})", rel, rel, {"reason": reason},
+                    "Review the file by hand or require the vendor to ship reviewable source.")
+
+
 def analyze_file(path: Path, **opts: Any) -> AnalysisReport:
-    """Scan one text file, or every text file under a directory, for injection/exfiltration/execution risks."""
+    """Scan one file, or every file under a directory (including hidden files, `dist/` and `node_modules/`; only
+    `.git/` is pruned), for injection/exfiltration/execution risks. Binary files are scanned as decoded text and
+    reported; files over `max_bytes` (default 10 MB) are reported, not read. Nothing is skipped silently except
+    media and lockfiles."""
     path = Path(path)
+    max_bytes = int(opts.get("max_bytes", MAX_FILE_BYTES))
     findings: list[Finding] = []
     scanned = truncated = 0
-    for file in iter_files(path):
-        if _skip(file):
+    for file in iter_files(path, prune_vendored=False):
+        if skip(file):
             continue
-        text = read_text_file(file)
-        if text is None:
-            continue
-        scanned += 1
         rel = file.relative_to(path).as_posix() if path.is_dir() else str(file)
+        text = read_text_file(file, max_bytes, allow_binary=True)
+        if text is None:
+            findings.append(_unreviewable(rel, file, f"larger than {max_bytes} bytes or unreadable; not scanned"))
+            continue
+        if is_binary_text(text):
+            findings.append(_unreviewable(rel, file, "binary content (null bytes); scanned as decoded text"))
+        scanned += 1
         file_findings = sorted(scan_text(text, rel), key=lambda f: -SEVERITY_ORDER[f.severity])
         truncated += max(0, len(file_findings) - MAX_FINDINGS_PER_FILE)
         findings.extend(file_findings[:MAX_FINDINGS_PER_FILE])

@@ -23,7 +23,7 @@ WORKFLOW = "adw_plan_iso"
 
 
 def run(issue: str | None, issue_file: str | None, adw_id: str | None = None,
-        model_set: ModelSet = "base", issue_class: str | None = None) -> str:
+        model_set: ModelSet = "base", issue_class: str | None = None, issue_sha256: str | None = None) -> str:
     """Returns the adw_id. Raises on failure."""
     adw_id = validate_adw_id(adw_id) if adw_id else make_adw_id()
     state = ADWState.load_or_create(adw_id, model_set=model_set, budget_usd=default_budget_usd(), domain="swe")
@@ -31,7 +31,7 @@ def run(issue: str | None, issue_file: str | None, adw_id: str | None = None,
     state.save()
 
     with ops.phase(state, "plan"):
-        payload = ops.load_issue(issue, issue_file)
+        payload = ops.load_issue(issue, issue_file, issue_sha256)
         issue_path = ops.write_issue_input(adw_id, payload)
         state.update(issue_number=payload.number, issue_title=payload.title)
         state.save()
@@ -69,10 +69,11 @@ def main() -> None:
     src.add_argument("--issue-file", help="local markdown issue (first '# ' line is the title)")
     p.add_argument("--adw-id")
     p.add_argument("--model-set", choices=["base", "heavy"], default="base")
+    p.add_argument("--issue-sha256", help="refuse to run if the issue title+body no longer match (set by triggers)")
     a = p.parse_args()
 
     def entry() -> bool:
-        print(run(a.issue, a.issue_file, a.adw_id, a.model_set))
+        print(run(a.issue, a.issue_file, a.adw_id, a.model_set, issue_sha256=a.issue_sha256))
         return True
 
     main_wrapper(entry, lambda: a.adw_id)

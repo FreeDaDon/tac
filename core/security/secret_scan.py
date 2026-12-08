@@ -50,12 +50,16 @@ RULES: tuple[SecretRule, ...] = (
 )
 GENERIC_RULE_ID = "SECRET-GENERIC-HIGH-ENTROPY"
 _SECRET_KEY = re.compile(
-    r"(?i)secret|token|passwd|password|api[_\-]?key|access[_\-]?key|private[_\-]?key|credential")
+    r"(?i)secret|token|passwd|password|api[_\-]?key|access[_\-]?key|private[_\-]?key|credential"
+    r"|(?:^|[_\-.])(?:key|pat)$")
 # The key is a whole identifier token (lookbehind + possessive run), so matching stays linear on any input.
 _KEY = r"(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{1,128}+)[\"']?\s*+[:=]\s*+"
 _GENERIC_ASSIGNMENT = re.compile(_KEY + r"[\"']([A-Za-z0-9+/=_\-.~]{16,}+)[\"']")
 _UNQUOTED_ASSIGNMENT = re.compile(_KEY + r"([^\s\"'`,;]{8,}+)")
-_PLACEHOLDER = re.compile(r"(?i)(example|placeholder|changeme|your[_\-]|xxxx|dummy|\$\{|<)")
+_PLACEHOLDER = re.compile(r"(?i)(example|placeholder|changeme|your[_\-]|xxx|dummy|\$\{|<)")
+_SECRET_CHARS = re.compile(r"[A-Za-z0-9+/=_\-.~]{16,}")
+# `settings.API_TOKEN`, `get_api_token`: references to a secret, not a secret.
+_IDENTIFIER = re.compile(r"[A-Za-z_]+(?:\.[A-Za-z_]+)*|[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
 
 
 @dataclass(frozen=True)
@@ -160,16 +164,19 @@ def scan_text(text: str, path: str = "", entropy_threshold: float = DEFAULT_ENTR
                 matched_spans.append(m.span(rule.group))
                 matches.append(SecretMatch(rule.rule_id, rule.title, rule.severity, path, line_no, secret,
                                            round(shannon_entropy(secret), 3)))
-        for m in _GENERIC_ASSIGNMENT.finditer(line):
+        # Quoted (`key = "v"`) and env/shell/YAML style unquoted (`API_KEY=v`, `password: v`) assignments.
+        for m in (*_GENERIC_ASSIGNMENT.finditer(line), *_UNQUOTED_ASSIGNMENT.finditer(line)):
             secret = m.group(2)
             start, end = m.span(2)
             if not _SECRET_KEY.search(m.group(1)) or any(s < end and start < e for s, e in matched_spans) \
                     or _PLACEHOLDER.search(secret):
                 continue
+            if m.re is _UNQUOTED_ASSIGNMENT and (not _SECRET_CHARS.fullmatch(secret) or _IDENTIFIER.fullmatch(secret)):
+                continue  # `os.getenv(...)`, `$VAR`, URLs, identifiers
             entropy = shannon_entropy(secret)
             if entropy >= entropy_threshold and _mixed_charset(secret):
                 matches.append(SecretMatch(GENERIC_RULE_ID, f"High-entropy value assigned to `{m.group(1)}`",
-                                           "medium", path, line_no, secret, round(entropy, 3)))
+                                           "high", path, line_no, secret, round(entropy, 3)))
     return matches
 
 
@@ -185,31 +192,40 @@ def _is_skipped_dir(rel_parts: tuple[str, ...]) -> bool:
     return any(rel_parts[i : i + len(seq)] == seq for seq in SKIP_PATH_PARTS for i in range(len(rel_parts)))
 
 
-def iter_files(root: Path) -> Iterator[Path]:
-    """Deterministically walk `root`, pruning vendored/ephemeral directories and never following symlinks."""
+def iter_files(root: Path, prune_vendored: bool = True, pruned: list[str] | None = None) -> Iterator[Path]:
+    """Deterministically walk `root`, never following symlinks. Vendored/ephemeral directories (SKIP_DIRS) are pruned
+    and recorded in `pruned`; with `prune_vendored=False` only `.git` is."""
     if root.is_file():
         yield root
         return
     for dirpath, dirnames, filenames in os.walk(root):
         base = Path(dirpath)
         rel = base.relative_to(root).parts
-        dirnames[:] = sorted(d for d in dirnames if not _is_skipped_dir((*rel, d)))
+        skip = [d for d in dirnames if (_is_skipped_dir((*rel, d)) if prune_vendored else d == ".git")]
+        if pruned is not None:
+            pruned.extend(Path(*rel, d).as_posix() for d in skip)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip)
         for name in sorted(filenames):
             if not (base / name).is_symlink():
                 yield base / name
 
 
-def read_text_file(path: Path, max_bytes: int = DEFAULT_MAX_BYTES) -> str | None:
-    """File contents, or None for binary / oversized / unreadable files."""
+def read_text_file(path: Path, max_bytes: int = DEFAULT_MAX_BYTES, allow_binary: bool = False) -> str | None:
+    """File contents, or None for oversized / unreadable files, and for binary ones (a null byte in the first 8 KB)
+    unless `allow_binary` (then the bytes are decoded with replacement characters and scanned like text)."""
     try:
         if path.stat().st_size > max_bytes:
             return None
         data = path.read_bytes()
     except OSError:
         return None
-    if b"\x00" in data[:8192]:
+    if b"\x00" in data[:8192] and not allow_binary:
         return None
     return data.decode("utf-8", errors="replace")
+
+
+def is_binary_text(text: str) -> bool:
+    return "\x00" in text[:8192]
 
 
 def _to_finding(match: SecretMatch, location_path: str) -> Finding:
@@ -233,20 +249,32 @@ def scan_paths(
     allowlist_root: Path | None = None,
     entropy_threshold: float = DEFAULT_ENTROPY_THRESHOLD,
     max_bytes: int = DEFAULT_MAX_BYTES,
-) -> tuple[list[Finding], dict[str, int]]:
-    """Scan files/directories. Allowlist globs are matched against paths relative to `allowlist_root`."""
+) -> tuple[list[Finding], dict[str, Any]]:
+    """Scan files/directories. Allowlist globs are matched against paths relative to `allowlist_root`.
+
+    Binary files are scanned too (a key inside a sqlite file or a null-prefixed file is still a leak). A file over
+    `max_bytes` is not read; it becomes a SECRET-SCAN-SKIPPED finding so the gap is visible (a path glob can
+    suppress it). Vendored/ephemeral directories (SKIP_DIRS: node_modules, .venv, dist, ...) are pruned for speed
+    and listed in the `dirs_skipped` metric, not reported as findings: the pipeline gate fails on any finding,
+    and every installed worktree has them."""
     findings: list[Finding] = []
-    stats = {"files_scanned": 0, "files_skipped": 0, "suppressed": 0, "suppressed_by_fingerprint": 0,
-             "suppressed_by_glob": 0}
+    stats: dict[str, Any] = {"files_scanned": 0, "files_skipped": 0, "suppressed": 0, "suppressed_by_fingerprint": 0,
+                             "suppressed_by_glob": 0}
+    pruned: list[str] = []
     for top in paths:
-        for file in iter_files(top):
-            text = read_text_file(file, max_bytes)
-            if text is None:
-                stats["files_skipped"] += 1
-                continue
-            stats["files_scanned"] += 1
+        for file in iter_files(top, pruned=pruned):
             rel_to_allow = _relative(file, allowlist_root)
             display = _relative(file, top if top.is_dir() else top.parent)
+            text = read_text_file(file, max_bytes, allow_binary=True)
+            if text is None:
+                stats["files_skipped"] += 1
+                if allowlist and allowlist.reason(rel_to_allow, "") == "glob":
+                    stats["suppressed"] += 1
+                    stats["suppressed_by_glob"] += 1
+                else:
+                    findings.append(_skipped_finding(display, max_bytes))
+                continue
+            stats["files_scanned"] += 1
             for match in scan_text(text, display, entropy_threshold):
                 reason = allowlist.reason(rel_to_allow, match.fingerprint) if allowlist else None
                 if reason:
@@ -254,7 +282,15 @@ def scan_paths(
                     stats[f"suppressed_by_{reason}"] += 1
                     continue
                 findings.append(_to_finding(match, display))
+    stats["dirs_skipped"] = pruned
     return findings, stats
+
+
+def _skipped_finding(display: str, max_bytes: int) -> Finding:
+    return Finding(rule_id="SECRET-SCAN-SKIPPED", title=f"File not scanned: larger than {max_bytes} bytes or unreadable",
+                   severity="medium", category="coverage", resource=display, location=display,
+                   evidence={"max_bytes": max_bytes},
+                   recommendation="Scan it with a higher max_bytes, remove it, or allowlist its exact path.")
 
 
 def _relative(path: Path, root: Path | None) -> str:

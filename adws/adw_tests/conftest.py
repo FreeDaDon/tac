@@ -57,6 +57,15 @@ def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
 
 
+@pytest.fixture(autouse=True)
+def _fresh_process_records() -> None:
+    """Each test is its own orchestrator process: no spend or verdicts carried over from another."""
+    from adws.adw_modules import budget, gates
+
+    budget._process_spend.clear()
+    gates._attested.clear()
+
+
 @pytest.fixture
 def tac_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "repo"

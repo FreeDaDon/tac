@@ -82,19 +82,28 @@ def _e2e_specs() -> list[Path]:
     return sorted(spec_dir.glob("test_*.md")) if spec_dir.exists() else []
 
 
-def missing_evidence(result: E2ETestResult, adw_id: str, since: float) -> str | None:
-    """A 'passed' self-report counts only with screenshots this call wrote inside the run's directory."""
+IMAGE_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")
+
+
+def missing_evidence(result: E2ETestResult, img_dir: Path, since: float) -> str | None:
+    """A 'passed' self-report counts only with PNG/JPEG screenshots this call wrote into its own
+    screenshot dir (not any recent file in the run dir, such as the runner's prompt.md)."""
     if not result.passed:
         return None
     if not result.screenshots:
         return "reported passed without screenshot evidence"
     for shot in result.screenshots:
         try:
-            path = resolve_inside(run_dir(adw_id), shot)
+            path = resolve_inside(img_dir, shot)
         except SecurityError:
-            return f"screenshot outside the run directory: {shot}"
-        if not path.is_file() or path.stat().st_size == 0 or path.stat().st_mtime < since:
-            return f"screenshot missing, empty, or older than this test: {shot}"
+            return f"screenshot outside this test's screenshot dir: {shot}"
+        if path.is_symlink() or not path.is_file() or path.stat().st_mtime < since:
+            return f"screenshot missing or older than this test: {shot}"
+        if path.suffix.lower() not in (".png", ".jpg", ".jpeg"):
+            return f"screenshot is not a .png/.jpg file: {shot}"
+        with open(path, "rb") as fh:
+            if not fh.read(8).startswith(IMAGE_MAGIC):
+                return f"screenshot is not a PNG or JPEG image: {shot}"
     return None
 
 
@@ -111,15 +120,15 @@ def run_e2e_with_repair(state: ADWState) -> GateResult:
         out = []
         for i, spec in enumerate(specs):
             started = time.time() - 1
+            img_dir = run_dir(state.adw_id) / f"e2e_runner_{attempt}_{i}" / "img"
             resp = execute_template(AgentRequest(
                 adw_id=state.adw_id, agent_name=f"e2e_runner_{attempt}_{i}", slash_command="/test_e2e",
-                args=[state.adw_id, f"e2e_runner_{attempt}_{i}", str(spec), url,
-                      str(run_dir(state.adw_id) / f"e2e_runner_{attempt}_{i}" / "img")], working_dir=wt))
+                args=[state.adw_id, f"e2e_runner_{attempt}_{i}", str(spec), url, str(img_dir)], working_dir=wt))
             try:
                 if not resp.success:
                     raise ValueError(resp.output[:500])
                 result = parse_json(resp.output, E2ETestResult)
-                problem = missing_evidence(result, state.adw_id, started)
+                problem = missing_evidence(result, img_dir, started)
                 if problem:
                     raise ValueError(problem)
                 out.append(result)

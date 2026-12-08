@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import subprocess
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -80,13 +81,18 @@ def active_count() -> int:
 
 
 def launch(workflow: str, issue: str | None = None, issue_file: str | None = None, adw_id: str | None = None,
-           model_set: str = "base", max_concurrent: int = 5) -> subprocess.Popen:
+           model_set: str = "base", max_concurrent: int = 5, issue_sha256: str | None = None) -> subprocess.Popen:
+    """issue_sha256 pins the issue text a trusted user approved; the workflow refuses edited text."""
     if workflow not in ALLOWED_WORKFLOWS:
         raise ValueError(f"workflow {workflow!r} is not allowed")
     argv = ["uv", "run", str(project_root() / "adws" / f"{workflow}.py")]
     if issue:
         issue = validate_issue_number(issue)
         argv += ["--issue", issue]
+    if issue_sha256:
+        if not re.fullmatch(r"[0-9a-f]{64}", issue_sha256):
+            raise ValueError("issue_sha256 must be a lowercase hex sha256 digest")
+        argv += ["--issue-sha256", issue_sha256]
     if issue_file:
         argv += ["--issue-file", str(Path(issue_file).resolve())]
     if adw_id:
@@ -107,5 +113,5 @@ def launch(workflow: str, issue: str | None = None, issue_file: str | None = Non
                                     start_new_session=True)
         _children.append(proc)
         (_active_dir() / f"{proc.pid}.json").write_text(
-            json.dumps({"pid": proc.pid, "workflow": workflow, "issue": issue or ""}))
+            json.dumps({"pid": proc.pid, "workflow": workflow, "issue": issue or "", "adw_id": adw_id or ""}))
     return proc

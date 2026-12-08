@@ -8,10 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from core.common import AnalysisReport, Finding, FindingSeverity
-from core.loaders import get_field, load_jsonl
+from core.loaders import get_field, load_jsonl, safe_load_yaml
 
 TOOL = "sigma"
 SUPPORTED_MODIFIERS = frozenset({"contains", "startswith", "endswith", "re", "all"})
@@ -25,7 +23,7 @@ class SigmaError(ValueError):
 
 
 def load_rule(path: Path) -> dict[str, Any]:
-    rule = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    rule = safe_load_yaml(Path(path).read_text(encoding="utf-8"))
     if not isinstance(rule, dict) or not isinstance(rule.get("detection"), dict):
         raise SigmaError(f"{path}: not a Sigma rule (no detection map)")
     return rule

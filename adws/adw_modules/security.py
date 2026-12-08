@@ -123,7 +123,6 @@ SAFE_ENV_KEYS = {
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_PATH",
     "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR",
-    "HOME",
     "USER",
     "PATH",
     "SHELL",
@@ -137,18 +136,41 @@ SAFE_ENV_KEYS = {
 }
 # Never handed to agent-written code (gates, the app under test): the dashboard token included.
 GATE_ENV_DROP = {"ANTHROPIC_API_KEY", "TAC_DASHBOARD_TOKEN"}
+_gate_home: Path | None = None
 
 
-def safe_subprocess_env() -> dict[str, str]:
-    """Allowlisted environment for subprocesses. GitHub and Jev credentials are never included:
-    the orchestrator does all pushing, PR and Jev calls in-process."""
+def _package_caches() -> dict[str, str]:
+    """Point uv and npm at the operator's caches so a sandboxed HOME does not re-download everything."""
+    home = Path.home()
+    return {
+        "UV_CACHE_DIR": os.environ.get("UV_CACHE_DIR") or str(home / ".cache" / "uv"),
+        "UV_PYTHON_INSTALL_DIR": os.environ.get("UV_PYTHON_INSTALL_DIR") or str(home / ".local" / "share" / "uv" / "python"),
+        "npm_config_cache": os.environ.get("npm_config_cache") or str(home / ".npm"),
+    }
+
+
+def safe_subprocess_env(home: Path) -> dict[str, str]:
+    """Allowlisted environment for agent subprocesses, with HOME replaced by an empty sandbox.
+
+    GitHub and Jev credentials are never included: the orchestrator does all pushing, PR and Jev
+    calls in-process. The operator's HOME is not passed either, so gh, git credential helpers, SSH
+    keys and cloud CLIs find no credentials, and the agent cannot rewrite the operator's own
+    ~/.claude settings, ~/.gitconfig or shell profile through HOME."""
+    home.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k in SAFE_ENV_KEYS}
+    env.update(_package_caches(), HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"))
     env.setdefault("PYTHONUNBUFFERED", "1")
     return env
 
 
 def untrusted_code_env() -> dict[str, str]:
-    """Environment for running code the agent wrote (gates, app under test): no credentials at all."""
-    env = {k: v for k, v in safe_subprocess_env().items() if k not in GATE_ENV_DROP}
+    """Environment for running code the agent wrote (gates, app under test): no credentials at all,
+    and a HOME of its own (one per orchestrator process) instead of the operator's."""
+    global _gate_home
+    if _gate_home is None:
+        import tempfile
+
+        _gate_home = Path(tempfile.mkdtemp(prefix="tac-gate-home-"))
+    env = {k: v for k, v in safe_subprocess_env(_gate_home).items() if k not in GATE_ENV_DROP}
     env["VIRTUAL_ENV"] = ""
     return env

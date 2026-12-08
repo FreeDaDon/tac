@@ -187,6 +187,11 @@ def _install_log_redaction() -> None:
 
 
 async def _read_json_capped(request: Request) -> Any:
+    # Only application/json forces a CORS preflight. text/plain, form and multipart bodies are "simple"
+    # requests any website can send, so without this a page the operator visits could post fake events.
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        raise HTTPException(415, "Content-Type must be application/json")
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > MAX_PAYLOAD_BYTES:
         raise HTTPException(413, f"payload exceeds {MAX_PAYLOAD_BYTES} bytes")

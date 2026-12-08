@@ -8,6 +8,9 @@ Locks (all required):
      merged (only post_gate_paths, i.e. the documenter's files, may change after a verdict)
   4. run budget not exhausted
   5. a GitHub PR exists and its CI checks are green
+  6. every required verdict was produced by this process (state.json is agent-reachable, so a
+     verdict read from disk alone is not trusted): Zero-Touch ships only from the process that ran
+     the gates, i.e. adw_sdlc_zte_iso.py without --resume. Run standalone, this script can only report.
 The main working copy is never checked out or modified (tac-7 merged locally on main).
 
 Usage: uv run adws/adw_ship_iso.py --adw-id ab12cd34 [--dry-run]
@@ -19,10 +22,10 @@ import argparse
 
 from adws.adw_modules import github, telemetry
 from adws.adw_modules import workflow_ops as ops
-from adws.adw_modules.budget import Budget
+from adws.adw_modules.budget import Budget, run_budget_usd
 from adws.adw_modules.cli import main_wrapper, require_state
 from adws.adw_modules.domains import get_domain
-from adws.adw_modules.gates import head_sha, stale_gates
+from adws.adw_modules.gates import head_sha, stale_gates, unattested_gates
 from adws.adw_modules.git_ops import has_remote
 from adws.adw_modules.state import ADWState
 from adws.adw_modules.utils import env_flag
@@ -50,9 +53,13 @@ def ship_blockers(state: ADWState, check_remote: bool = True) -> list[str]:
         stale = stale_gates(report, state.working_dir(), list(domain.required_gates))
         if stale:
             reasons.append(f"gates judged an older commit: {stale}")
+        unattested = unattested_gates(report, list(domain.required_gates))
+        if unattested:
+            reasons.append(f"gate verdicts not produced by this process (re-run the pipeline without --resume): "
+                           f"{unattested}")
     if d.e2e_skipped:
         reasons.append("E2E was skipped")
-    if Budget(d.budget_usd, d.usage).exhausted:
+    if Budget(run_budget_usd(d.budget_usd), d.usage).exhausted:
         reasons.append("budget exhausted")
     if check_remote:
         if not d.branch_name or not has_remote(state.working_dir()):

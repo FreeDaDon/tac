@@ -136,7 +136,7 @@ def test_webhook_decisions(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def comment(body: str, user: str = "les", labels: list[str] | None = None) -> dict:
         return {"action": "created", "comment": {"body": body, "user": {"login": user}},
-                "issue": {"number": 1, "labels": [{"name": n} for n in labels or []]}}
+                "issue": {"number": 1, "user": {"login": "les"}, "labels": [{"name": n} for n in labels or []]}}
 
     assert decide("issue_comment", comment("/adw sdlc")) == ("adw_sdlc_iso", "base")
     assert decide("issue_comment", comment("/adw sdlc heavy")) == ("adw_sdlc_iso", "heavy")

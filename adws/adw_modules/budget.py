@@ -62,7 +62,22 @@ def _ledger(adw_id: str) -> Path:
     return run_dir(adw_id) / "usage.jsonl"
 
 
+# Spend this process recorded. The ledger sits where an agent's shell can rewrite it, so spent()
+# never reports less than this process itself saw.
+_process_spend: dict[str, Usage] = {}
+
+
+def run_budget_usd(state_budget: float) -> float:
+    """The persisted budget, capped by the operator's TAC_RUN_BUDGET_USD: a rewritten state file can
+    lower a run's budget, never raise it (0 means unlimited, so it counts as the largest value)."""
+    operator = default_budget_usd()
+    if operator <= 0:
+        return state_budget
+    return operator if state_budget <= 0 else min(state_budget, operator)
+
+
 def record_usage(adw_id: str, usage: Usage, command: str = "") -> None:
+    _process_spend[adw_id] = _process_spend.get(adw_id, Usage()).add(usage)
     path = _ledger(adw_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as fh:
@@ -72,13 +87,20 @@ def record_usage(adw_id: str, usage: Usage, command: str = "") -> None:
 
 
 def spent(adw_id: str) -> Usage:
+    """Total spend: the ledger, but never less than this process recorded. A negative or unreadable
+    row is tampering and exhausts the budget."""
     path = _ledger(adw_id)
     total = Usage()
-    if not path.exists():
-        return total
-    for line in path.read_text().splitlines():
+    for line in path.read_text().splitlines() if path.exists() else []:
         if line.strip():
-            row = json.loads(line)
-            row.pop("command", None)
-            total = total.add(Usage.model_validate(row))
-    return total
+            try:
+                row = json.loads(line)
+                row.pop("command", None)
+                usage = Usage.model_validate(row)
+            except (ValueError, AttributeError):
+                usage = Usage(cost_usd=float("inf"))
+            if usage.cost_usd < 0 or min(usage.input_tokens, usage.output_tokens) < 0:
+                usage = Usage(cost_usd=float("inf"))
+            total = total.add(usage)
+    seen = _process_spend.get(adw_id)
+    return seen if seen and seen.cost_usd > total.cost_usd else total

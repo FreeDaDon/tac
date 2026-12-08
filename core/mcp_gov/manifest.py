@@ -32,6 +32,10 @@ from core.security.secret_scan import RULES as SECRET_RULES
 
 TOOL = "mcp_manifest"
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# Mirrors the server_url validations of infra/terraform/modules/mcp-connector: a dotted DNS hostname whose last label
+# starts with a letter (so no IP literal in any notation), no `user@` part, then an optional port and path.
+DNS_HOST_URL = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z](?:[a-z0-9-]*[a-z0-9])?(?::[0-9]{1,5})?(?:[/?#]\S*)?")
+FORBIDDEN_HOST = re.compile(r"(?:[a-z0-9.-]+\.)?(?:localhost|localhost\.localdomain|metadata\.google\.internal)(?:[:/?#]|$)")
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "cmd", "cmd.exe", "powershell", "pwsh", "powershell.exe"})
 INLINE_FLAGS = {"python": ("-c",), "python3": ("-c",), "node": ("-e", "--eval"), "deno": ("eval",), "ruby": ("-e",),
                 "perl": ("-e",), "sh": ("-c",), "bash": ("-c",), "zsh": ("-c",), "cmd": ("/c", "/k"),
@@ -181,9 +185,16 @@ def _is_secret_literal(key: str, value: Any) -> bool:
 
 def check_transport(s: McpServer) -> list[Finding]:
     out: list[Finding] = []
-    if s.url.lower().startswith("http://") and s.host not in LOCAL_HOSTS:
-        out.append(_f("MCP-TRANSPORT-PLAINTEXT", "high", "transport", "Remote MCP endpoint over plaintext HTTP", s,
-                      "Require TLS (https) for every non-loopback endpoint.", url=sanitize_untrusted(s.url, 200)))
+    scheme, sep, rest = s.url.strip().lower().partition("://")
+    if s.url and scheme != "https":
+        out.append(_f("MCP-TRANSPORT-PLAINTEXT", "high", "transport", "MCP endpoint does not use HTTPS", s,
+                      "Require https:// for every endpoint (no http://, ws:// or other schemes).",
+                      url=sanitize_untrusted(s.url, 200)))
+    if s.url and (not sep or not DNS_HOST_URL.fullmatch(rest) or FORBIDDEN_HOST.match(rest)):
+        out.append(_f("MCP-ENDPOINT-HOST", "high", "transport",
+                      "MCP endpoint host is an IP literal, loopback, cloud metadata, single-label host, or has a user@ part",
+                      s, "Point the connector at a public DNS hostname; never at an address, loopback or metadata service.",
+                      url=sanitize_untrusted(s.url, 200)))
     for key in ("verify_tls", "tls_verify", "verifyTls", "rejectUnauthorized", "verify_ssl"):
         if s.raw.get(key) is False:
             out.append(_f("MCP-TLS-VERIFY-OFF", "high", "transport", "TLS certificate verification disabled", s,
@@ -324,7 +335,8 @@ def check_tools(s: McpServer, max_tools: int) -> list[Finding]:
                           f"Tool {name!r} claims readOnlyHint but its name implies it changes state", s,
                           "Correct the annotation or the tool; a false read-only claim bypasses client safeguards.",
                           location=loc, tool=name))
-        props = _dict(_dict(t.get("inputSchema") or t.get("input_schema")).get("properties"))
+        # Keys are stringified: YAML allows `1:` or `true:` as a property name, and a crash here would drop every finding.
+        props = {str(k): v for k, v in _dict(_dict(t.get("inputSchema") or t.get("input_schema")).get("properties")).items()}
         loose = sorted(p for p, spec in props.items() if p.lower() in DANGEROUS_PARAMS and isinstance(spec, dict)
                        and spec.get("type", "string") == "string"
                        and not any(k in spec for k in ("enum", "pattern", "maxLength", "format", "const")))
