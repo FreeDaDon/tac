@@ -91,7 +91,9 @@ def pinned_settings(adw_id: str) -> Path:
 
     Claude Code resolves $CLAUDE_PROJECT_DIR to the agent's cwd, i.e. the worktree it can edit.
     Pinning the hooks to the main checkout means an agent that rewrites its worktree copy of a
-    hook or of settings.json cannot disable the guard for later phases.
+    hook or of settings.json cannot disable the guard for later phases. No file sources are loaded
+    (`--setting-sources ""`): not the worktree's project settings, and not the operator's personal
+    ~/.claude config, whose hooks, plugins and MCP servers made trivial agent calls ~7x pricier.
     """
     root = project_root()
     text = (root / ".claude" / "settings.json").read_text()
@@ -133,7 +135,7 @@ class ClaudeRunner:
         if not request.working_dir:
             raise ValueError("ClaudeRunner needs a working_dir (execute_template supplies a scratch dir)")
         cmd = [CLAUDE_PATH, "-p", "--model", model, "--output-format", "stream-json", "--verbose",
-               "--setting-sources", "user", "--settings", str(pinned_settings(request.adw_id)),
+               "--setting-sources", "", "--settings", str(pinned_settings(request.adw_id)),
                "--strict-mcp-config"]
         mcp = project_root() / ".mcp.json"
         if request.read_only:
